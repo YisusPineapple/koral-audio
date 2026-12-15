@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Koral Audio Resonance Prism">
+  <polygon points="50,6 92,38 74,92 16,66" fill="#1e3a8a" />
+  <polygon points="50,14 82,42 46,84 22,52" fill="#3b82f6" />
+  <polygon points="48,22 66,46 46,70" fill="#f8fafc" />
+  <circle cx="64" cy="58" r="11" fill="#0f172a" />
+  <circle cx="64" cy="58" r="5" fill="#facc15" />
+</svg>

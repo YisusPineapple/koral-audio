@@ -1,0 +1,22 @@
+app-id: com.koral.audioplayer
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+command: koral_linux
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --filesystem=xdg-music:ro
+  - --device=dri
+modules:
+  - name: koral-audio
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DKORAL_BUILD_LINUX=ON
+      - -DKORAL_BUILD_TESTS=OFF
+    sources:
+      - type: dir
+        path: ../..

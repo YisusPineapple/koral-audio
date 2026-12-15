@@ -1,0 +1,43 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+koral_bench
+koral_tests
+koral_linux
+
+# Android Gradle & NDK
+android/.gradle/
+android/local.properties
+android/**/build/
+android/**/.cxx/
+*.apk
+*.aab
+*.apks
+
+# Packaging outputs
+*.deb
+*.rpm
+*.pkg.tar.zst
+*.AppImage
+*.flatpak
+flatpak-repo/
+.flatpak-builder/
+
+# IDE & OS clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+*~

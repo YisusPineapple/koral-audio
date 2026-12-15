@@ -1,0 +1,35 @@
+Koral Audio — Native Offline Audio Player (Linux & Android)
+Copyright (C) 2026 Jesús Piña <jesuspina0930@gmail.com> and Koral Audio Contributors
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the LICENSE file for details.
+
+================================================================================
+CLEAN-ROOM & ATTRIBUTION NOTICE
+================================================================================
+1. All internal C17 DSP code (`engine_c/`), C++17/C++20 core logic (`core_cpp/`),
+   Linux shell (`linux/`), and Android JNI/Media3 integration (`android/`) are
+   original clean-room implementations written specifically for Koral Audio.
+   Koral Audio is independent and not derived from proprietary audio players.
+
+2. Optional system/runtime integrations (linked dynamically or via Android
+   Gradle build) and Web companion studio dependencies remain governed by
+   their respective upstream licenses:
+   - FFmpeg (LGPL-2.1+ / GPL-2.0+)
+   - PipeWire (MIT License)
+   - ALSA alsa-lib (LGPL-2.1+)
+   - SDL3 (zlib License)
+   - AndroidX / Jetpack Compose / Media3 / Guava ListenableFuture (Apache License 2.0)
+   - CMake & CPack (BSD-3-Clause)
+   - React, React DOM, Motion, Tailwind CSS, Vite, Express (MIT) & Lucide Icons (ISC)
+
+3. See CREDITS.md and THIRD_PARTY_NOTICES.md for full open-source standards,
+   DSP algorithm literature attributions, PKZIP RFC 1951 `.kskin` archive specs,
+   and SIL OFL 1.1 typography credits.
+
