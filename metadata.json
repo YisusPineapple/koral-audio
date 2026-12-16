@@ -1,0 +1,5 @@
+{
+  "name": "Koral Audio",
+  "description": "Offline-first audiophile music player featuring a 31-band parametric ISO EQ, ReplayGain 2.0, BS2B binaural crossfeed, adaptive transitions, CUE/LRC parsers, and portable .kskin UI identities.",
+  "requestFramePermissions": []
+}
