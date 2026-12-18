@@ -11,7 +11,9 @@
 
 #include <jni.h>
 #include <memory>
+#include <atomic>
 #include <mutex>
+#include <thread>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -22,6 +24,8 @@ struct AndroidRuntime {
   AndroidRuntime() : playlist_mgr(&store) {}
   std::mutex mu;
   phazor_ctx_t *audio = nullptr;
+  std::atomic<phazor_ctx_t *> audio_snapshot{nullptr};
+  std::atomic<uint32_t> active_renders{0};
   koral::LibraryStore store;
   koral::PlaylistCueManager playlist_mgr;
   koral::QueueController queue;
@@ -50,7 +54,12 @@ Java_com_koral_audioplayer_NativeBridge_nativeInitWithProfile(
   env->ReleaseStringUTFChars(stateDir, c_dir);
 
   if (rt.audio) {
+    rt.audio_snapshot.store(nullptr, std::memory_order_seq_cst);
+    while (rt.active_renders.load(std::memory_order_seq_cst) != 0) {
+      std::this_thread::yield();
+    }
     phazor_destroy(rt.audio);
+    rt.audio = nullptr;
   }
   uint32_t safe_sr = (sampleRate >= 8000 && sampleRate <= 384000) ? static_cast<uint32_t>(sampleRate) : 48000;
   phazor_perf_mode_t mode = (lowSpec == JNI_TRUE) ? PHAZOR_PERF_LOW_SPEC : PHAZOR_PERF_BALANCED;
@@ -59,6 +68,7 @@ Java_com_koral_audioplayer_NativeBridge_nativeInitWithProfile(
       2,
       PHAZOR_BACKEND_OBOE,
       mode);
+  rt.audio_snapshot.store(rt.audio, std::memory_order_release);
   rt.store.load_atomic(rt.state_path);
   return rt.audio != nullptr ? JNI_TRUE : JNI_FALSE;
 }
@@ -76,6 +86,10 @@ Java_com_koral_audioplayer_NativeBridge_nativeShutdown(JNIEnv *, jobject) {
     rt.store.save_atomic(rt.state_path);
   }
   if (rt.audio) {
+    rt.audio_snapshot.store(nullptr, std::memory_order_seq_cst);
+    while (rt.active_renders.load(std::memory_order_seq_cst) != 0) {
+      std::this_thread::yield();
+    }
     phazor_destroy(rt.audio);
     rt.audio = nullptr;
   }
@@ -193,16 +207,31 @@ Java_com_koral_audioplayer_NativeBridge_nativeSetBs2bPreset(JNIEnv *, jobject, j
 
 JNIEXPORT jint JNICALL
 Java_com_koral_audioplayer_NativeBridge_nativeRenderAudio(JNIEnv *env, jobject, jfloatArray outBuffer, jint frameCount) {
+  if (!outBuffer || frameCount <= 0 || frameCount > 65536) return 0;
   auto &rt = runtime();
-  std::lock_guard<std::mutex> lock(rt.mu);
-  if (!rt.audio || !outBuffer || frameCount <= 0 || frameCount > 65536) return 0;
+
+  /* Lock-free snapshot + active-render refcount prevents holding rt.mu on the audio callback.
+   * Control setters (EQ/BS2B) remain externally synchronized pending double-buffered DSP snapshots. */
+  rt.active_renders.fetch_add(1, std::memory_order_seq_cst);
+  phazor_ctx_t *ctx = rt.audio_snapshot.load(std::memory_order_seq_cst);
+  if (!ctx) {
+    rt.active_renders.fetch_sub(1, std::memory_order_release);
+    return 0;
+  }
 
   jsize arrLen = env->GetArrayLength(outBuffer);
-  if (arrLen < frameCount * 2) return 0;
+  if (arrLen < frameCount * 2) {
+    rt.active_renders.fetch_sub(1, std::memory_order_release);
+    return 0;
+  }
   jfloat *elems = env->GetFloatArrayElements(outBuffer, nullptr);
-  if (!elems) return 0;
-  size_t rendered = phazor_render_frames(rt.audio, elems, static_cast<size_t>(frameCount));
+  if (!elems) {
+    rt.active_renders.fetch_sub(1, std::memory_order_release);
+    return 0;
+  }
+  size_t rendered = phazor_render_frames(ctx, elems, static_cast<size_t>(frameCount));
   env->ReleaseFloatArrayElements(outBuffer, elems, 0);
+  rt.active_renders.fetch_sub(1, std::memory_order_release);
   return static_cast<jint>(rendered);
 }
 
