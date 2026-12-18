@@ -217,7 +217,11 @@ int main(int argc, char **argv) {
   koral::LibraryStore store;
   koral::PlaylistCueManager pl_mgr(&store);
   fs::path state_path = paths.data_dir / "library.state";
-  store.load_atomic(state_path.string());
+  if (fs::exists(state_path, ec) && !store.load_atomic(state_path.string())) {
+    std::cerr << "Error: failed to load existing library state at " << state_path
+              << "; refusing to overwrite state or backup.\n";
+    return 1;
+  }
 
   if (!scan_dir.empty()) {
     size_t added = scan_offline_folder(scan_dir, store, pl_mgr);

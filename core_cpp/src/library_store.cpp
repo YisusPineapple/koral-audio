@@ -458,23 +458,27 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
   std::ifstream ifs(state_file_path, std::ios::binary);
   if (!ifs.is_open()) return false;
 
-  tracks_.clear();
-  playlists_.clear();
-  id_to_index_.clear();
-  identity_to_id_.clear();
+  LibraryStore staging;
   std::string line;
   constexpr size_t kMaxStateLines = 500000;
   constexpr size_t kMaxPlaylistRefs = 100000;
   size_t line_count = 0;
 
-  while (line_count < kMaxStateLines && std::getline(ifs, line)) {
+  while (std::getline(ifs, line)) {
     ++line_count;
+    if (line_count >= kMaxStateLines) {
+      std::fprintf(stderr,
+                   "LibraryStore::load_atomic error: '%s' reached kMaxStateLines (%zu); preserving existing state.\n",
+                   state_file_path.c_str(),
+                   kMaxStateLines);
+      return false;
+    }
     if (line.size() > 65536) continue;
     auto cols = split_tabs(line);
     if (cols.empty()) continue;
     if (cols[0] == "KORAL_NATIVE_STATE" && cols.size() >= 4) {
-      next_track_id_ = std::max<uint64_t>(1, safe_u64(cols[2], 1));
-      next_playlist_id_ = std::max<uint64_t>(1, safe_u64(cols[3], 1));
+      staging.next_track_id_ = std::max<uint64_t>(1, safe_u64(cols[2], 1));
+      staging.next_playlist_id_ = std::max<uint64_t>(1, safe_u64(cols[3], 1));
     } else if (cols[0] == "TRK" && cols.size() >= 22) {
       Track t;
       t.id = safe_u64(cols[1], 0);
@@ -509,32 +513,24 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
         t.end_ms = safe_u64(cols[24], 0);
         t.cue_sheet_path = unescape_field(cols[25]);
       }
-      if (t.id >= next_track_id_) next_track_id_ = t.id + 1;
-      const size_t new_index = tracks_.size();
+      if (t.id >= staging.next_track_id_) staging.next_track_id_ = t.id + 1;
+      const size_t new_index = staging.tracks_.size();
       const uint64_t tid = t.id;
       std::string key = track_identity_key(t);
-      tracks_.push_back(std::move(t));
-      id_to_index_[tid] = new_index;
-      if (!key.empty()) identity_to_id_.emplace(std::move(key), tid);
+      staging.tracks_.push_back(std::move(t));
+      staging.id_to_index_[tid] = new_index;
+      if (!key.empty()) staging.identity_to_id_.emplace(std::move(key), tid);
     } else if (cols[0] == "SIL" && cols.size() >= 9) {
-      apply_silence_scan(
-          safe_u64(cols[1], 0),
-          safe_u32(cols[2], 0),
-          safe_u32(cols[3], 0),
-          safe_u32(cols[4], 0),
-          cols[5] == "1",
-          cols[6] == "1",
-          cols[7] == "1",
+      staging.apply_silence_scan(
+          safe_u64(cols[1], 0), safe_u32(cols[2], 0), safe_u32(cols[3], 0),
+          safe_u32(cols[4], 0), cols[5] == "1", cols[6] == "1", cols[7] == "1",
           std::clamp(safe_f32(cols[8], -14.0f), -70.0f, 0.0f));
     } else if (cols[0] == "RG" && cols.size() >= 6) {
-      apply_replaygain(
-          safe_u64(cols[1], 0),
-          safe_f32(cols[2], 0.0f),
-          safe_f32(cols[3], 1.0f),
-          safe_f32(cols[4], 0.0f),
-          safe_f32(cols[5], 1.0f));
+      staging.apply_replaygain(
+          safe_u64(cols[1], 0), safe_f32(cols[2], 0.0f), safe_f32(cols[3], 1.0f),
+          safe_f32(cols[4], 0.0f), safe_f32(cols[5], 1.0f));
     } else if (cols[0] == "LYR" && cols.size() >= 3) {
-      set_track_lyric_offset(safe_u64(cols[1], 0), safe_i64(cols[2], 0));
+      staging.set_track_lyric_offset(safe_u64(cols[1], 0), safe_i64(cols[2], 0));
     } else if (cols[0] == "PLS" && cols.size() >= 5) {
       Playlist p;
       p.id = safe_u64(cols[1], 0);
@@ -549,11 +545,12 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
           if (tid > 0) p.track_ids.push_back(tid);
         }
       }
-      if (p.id >= next_playlist_id_) next_playlist_id_ = p.id + 1;
-      playlists_.push_back(std::move(p));
+      if (p.id >= staging.next_playlist_id_) staging.next_playlist_id_ = p.id + 1;
+      staging.playlists_.push_back(std::move(p));
     }
   }
-  rebuild_indexes();
+  staging.rebuild_indexes();
+  *this = std::move(staging);
   return true;
 }
 

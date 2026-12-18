@@ -1159,6 +1159,58 @@ static void test_p1_4_50k_tracks_linear_load_and_lookup() {
   fs::remove(state_path.string() + ".bak", ec);
 }
 
+static void test_p1_5_max_state_lines_preserves_state_and_bak() {
+  const fs::path base_dir = fs::temp_directory_path() / "koral_p1_5_test";
+  std::error_code ec;
+  fs::remove_all(base_dir, ec);
+  fs::create_directories(base_dir, ec);
+
+  const fs::path state_path = base_dir / "library.state";
+  const fs::path bak_path = base_dir / "library.state.bak";
+
+  koral::LibraryStore store;
+  koral::Track seed;
+  seed.path = "/music/keep_me.flac";
+  seed.filename = "keep_me.flac";
+  seed.extension = ".flac";
+  seed.title = "Keep Me";
+  const uint64_t sid = store.add_track(seed);
+  const bool lyr_ok = store.set_track_lyric_offset(sid, 321);
+  CHECK(lyr_ok);
+
+  const bool saved1 = store.save_atomic(state_path.string());
+  CHECK(saved1);
+  const bool saved2 = store.save_atomic(state_path.string());
+  CHECK(saved2);
+  CHECK(fs::exists(bak_path, ec));
+  const auto bak_size_before = fs::file_size(bak_path, ec);
+
+  {
+    std::ofstream ofs(state_path, std::ios::binary | std::ios::trunc);
+    ofs << "KORAL_NATIVE_STATE\t1\t2\t1\n";
+    for (size_t i = 1; i < 500005; ++i) {
+      ofs << "# filler line " << i << "\n";
+    }
+  }
+
+  const bool loaded_oversized = store.load_atomic(state_path.string());
+  CHECK(!loaded_oversized);
+
+  CHECK(store.tracks().size() == 1);
+  const koral::Track *kept = store.find_track(sid);
+  CHECK(kept != nullptr && kept->title == "Keep Me" && kept->lyric_offset_ms == 321);
+  CHECK(fs::exists(bak_path, ec));
+  CHECK(fs::file_size(bak_path, ec) == bak_size_before);
+
+  koral::LibraryStore recovered;
+  const bool loaded_bak = recovered.load_atomic(bak_path.string());
+  CHECK(loaded_bak);
+  CHECK(recovered.tracks().size() == 1);
+  CHECK(recovered.find_track(sid) != nullptr && recovered.find_track(sid)->lyric_offset_ms == 321);
+
+  fs::remove_all(base_dir, ec);
+}
+
 int main() {
   test_phazor_eq_and_headroom();
   test_bs2b_and_replaygain_and_bitperfect();
@@ -1182,7 +1234,8 @@ int main() {
   test_posix_rt_and_android_oboe_calibration();
   test_p1_3_single_id_generator_and_cue_scan_dedup();
   test_p1_4_50k_tracks_linear_load_and_lookup();
-  std::cout << "ALL 22 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+  test_p1_5_max_state_lines_preserves_state_and_bak();
+  std::cout << "ALL 23 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
   return 0;
 }
 
