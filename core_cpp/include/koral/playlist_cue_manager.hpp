@@ -41,6 +41,8 @@ public:
   const OfflinePlaylist *find_playlist(uint64_t playlist_id) const;
   const OfflinePlaylist *find_playlist_by_source(const std::string &source_file) const;
   const std::vector<OfflinePlaylist> &playlists() const { return playlists_; }
+  void clear();
+  void restore_playlist(OfflinePlaylist playlist);
 
   bool add_track(uint64_t playlist_id, Track track);
   bool remove_track_at(uint64_t playlist_id, size_t index);

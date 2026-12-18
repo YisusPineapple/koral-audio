@@ -65,6 +65,20 @@ const OfflinePlaylist *PlaylistCueManager::find_playlist(uint64_t playlist_id) c
   return nullptr;
 }
 
+void PlaylistCueManager::clear() {
+  playlists_.clear();
+  next_playlist_id_ = 1;
+}
+
+void PlaylistCueManager::restore_playlist(OfflinePlaylist playlist) {
+  if (playlist.id == 0) {
+    playlist.id = next_playlist_id_++;
+  } else if (playlist.id >= next_playlist_id_) {
+    next_playlist_id_ = playlist.id + 1;
+  }
+  playlists_.push_back(std::move(playlist));
+}
+
 const OfflinePlaylist *PlaylistCueManager::find_playlist_by_source(const std::string &source_file) const {
   const std::string norm_target = LibraryStore::normalize_track_path(source_file);
   for (const auto &pl : playlists_) {

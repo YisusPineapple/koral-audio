@@ -408,7 +408,7 @@ static bool fsync_parent_directory(const std::string &file_path) {
 }
 #endif
 
-bool LibraryStore::save_atomic(const std::string &state_file_path) const {
+bool LibraryStore::save_atomic(const std::string &state_file_path, const PlaylistCueManager *pl_mgr) const {
   std::string tmp_path = state_file_path + ".tmp";
   std::string bak_path = state_file_path + ".bak";
 
@@ -445,6 +445,22 @@ bool LibraryStore::save_atomic(const std::string &state_file_path) const {
       ofs << "\t" << tid;
     }
     ofs << "\n";
+  }
+  if (pl_mgr) {
+    for (const auto &pl : pl_mgr->playlists()) {
+      ofs << "OPL\t" << pl.id << "\t" << escape_field(pl.name) << "\t"
+          << escape_field(pl.source_file) << "\t" << (pl.dirty ? 1 : 0) << "\n";
+      for (const auto &t : pl.tracks) {
+        ofs << "OTRK\t" << pl.id << "\t" << t.id << "\t" << escape_field(t.path) << "\t"
+            << escape_field(t.filename) << "\t" << escape_field(t.extension) << "\t"
+            << escape_field(t.title) << "\t" << escape_field(t.artist) << "\t"
+            << escape_field(t.album) << "\t" << escape_field(t.genre) << "\t"
+            << escape_field(t.date) << "\t" << t.track_number << "\t" << t.duration_ms << "\t"
+            << t.sample_rate << "\t" << t.bit_depth << "\t" << static_cast<int>(t.channels) << "\t"
+            << static_cast<int>(t.source) << "\t" << t.start_ms << "\t" << t.end_ms << "\t"
+            << escape_field(t.cue_sheet_path) << "\n";
+      }
+    }
   }
 
   const std::string payload = ofs.str();
@@ -533,11 +549,13 @@ static float safe_f32(const std::string &s, float fallback = 0.0f) {
   }
 }
 
-bool LibraryStore::load_atomic(const std::string &state_file_path) {
+bool LibraryStore::load_atomic(const std::string &state_file_path, PlaylistCueManager *pl_mgr) {
   std::ifstream ifs(state_file_path, std::ios::binary);
   if (!ifs.is_open()) return false;
 
   LibraryStore staging;
+  std::vector<OfflinePlaylist> staged_opl;
+  std::unordered_map<uint64_t, size_t> opl_id_to_index;
   std::string line;
   constexpr size_t kMaxStateLines = 500000;
   constexpr size_t kMaxPlaylistRefs = 100000;
@@ -626,10 +644,54 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
       }
       if (p.id >= staging.next_playlist_id_) staging.next_playlist_id_ = p.id + 1;
       staging.playlists_.push_back(std::move(p));
+    } else if (pl_mgr && cols[0] == "OPL" && cols.size() >= 5) {
+      OfflinePlaylist pl;
+      pl.id = safe_u64(cols[1], 0);
+      if (pl.id == 0) continue;
+      pl.name = unescape_field(cols[2]);
+      pl.source_file = unescape_field(cols[3]);
+      pl.dirty = (cols[4] == "1");
+      opl_id_to_index[pl.id] = staged_opl.size();
+      staged_opl.push_back(std::move(pl));
+    } else if (pl_mgr && cols[0] == "OTRK" && cols.size() >= 20) {
+      const uint64_t pl_id = safe_u64(cols[1], 0);
+      auto it = opl_id_to_index.find(pl_id);
+      if (it == opl_id_to_index.end()) continue;
+      Track t;
+      t.id = safe_u64(cols[2], 0);
+      t.path = unescape_field(cols[3]);
+      t.filename = unescape_field(cols[4]);
+      t.extension = unescape_field(cols[5]);
+      t.codec = detect_codec_from_extension(t.extension);
+      t.title = unescape_field(cols[6]);
+      t.artist = unescape_field(cols[7]);
+      t.album = unescape_field(cols[8]);
+      t.genre = unescape_field(cols[9]);
+      t.date = unescape_field(cols[10]);
+      t.track_number = safe_u32(cols[11], 0);
+      t.duration_ms = safe_u64(cols[12], 0);
+      t.sample_rate = std::clamp<uint32_t>(safe_u32(cols[13], 44100), 8000, 384000);
+      t.bit_depth = static_cast<uint16_t>(std::clamp<uint32_t>(safe_u32(cols[14], 16), 8, 64));
+      t.channels = static_cast<uint8_t>(std::clamp<uint32_t>(safe_u32(cols[15], 2), 1, 16));
+      const uint32_t src_val = safe_u32(cols[16], 0);
+      if (src_val <= static_cast<uint32_t>(SourceType::Subsonic)) {
+        t.source = static_cast<SourceType>(src_val);
+      }
+      t.start_ms = safe_u64(cols[17], 0);
+      t.end_ms = safe_u64(cols[18], 0);
+      t.cue_sheet_path = unescape_field(cols[19]);
+      if (t.id >= staging.next_track_id_) staging.next_track_id_ = t.id + 1;
+      staged_opl[it->second].tracks.push_back(std::move(t));
     }
   }
   staging.rebuild_indexes();
   *this = std::move(staging);
+  if (pl_mgr) {
+    pl_mgr->clear();
+    for (auto &pl : staged_opl) {
+      pl_mgr->restore_playlist(std::move(pl));
+    }
+  }
   return true;
 }
 

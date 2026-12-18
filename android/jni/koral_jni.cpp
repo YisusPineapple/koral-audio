@@ -69,7 +69,7 @@ Java_com_koral_audioplayer_NativeBridge_nativeInitWithProfile(
       PHAZOR_BACKEND_OBOE,
       mode);
   rt.audio_snapshot.store(rt.audio, std::memory_order_release);
-  rt.store.load_atomic(rt.state_path);
+  rt.store.load_atomic(rt.state_path, &rt.playlist_mgr);
   return rt.audio != nullptr ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -83,7 +83,7 @@ Java_com_koral_audioplayer_NativeBridge_nativeShutdown(JNIEnv *, jobject) {
   auto &rt = runtime();
   std::lock_guard<std::mutex> lock(rt.mu);
   if (!rt.state_path.empty()) {
-    rt.store.save_atomic(rt.state_path);
+    rt.store.save_atomic(rt.state_path, &rt.playlist_mgr);
   }
   if (rt.audio) {
     rt.audio_snapshot.store(nullptr, std::memory_order_seq_cst);
@@ -263,6 +263,9 @@ Java_com_koral_audioplayer_NativeBridge_nativeImportCuePlaylist(
   if (c_base) env->ReleaseStringUTFChars(baseDir, c_base);
 
   const auto *pl = rt.playlist_mgr.find_playlist(pid);
+  if (pl && !rt.state_path.empty()) {
+    rt.store.save_atomic(rt.state_path, &rt.playlist_mgr);
+  }
   return pl ? static_cast<jint>(pl->tracks.size()) : 0;
 }
 

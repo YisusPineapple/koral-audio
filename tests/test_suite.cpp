@@ -1453,6 +1453,60 @@ static void test_p3_3_p3_4_curves_and_dsp_response() {
   CHECK(r_sq > 1e-4 && l_sq > r_sq);
 }
 
+static void test_p2_3_cue_playlist_persistence() {
+  namespace fs = std::filesystem;
+  const fs::path base_dir = fs::temp_directory_path() / "koral_p2_3_test";
+  std::error_code ec;
+  fs::remove_all(base_dir, ec);
+  fs::create_directories(base_dir, ec);
+  const fs::path state_path = base_dir / "library.state";
+
+  koral::LibraryStore store;
+  koral::PlaylistCueManager pl_mgr(&store);
+  const std::string cue_text =
+      "PERFORMER \"Test Artist\"\n"
+      "TITLE \"Test Album\"\n"
+      "FILE \"album.flac\" WAVE\n"
+      "  TRACK 01 AUDIO\n"
+      "    TITLE \"Opening\"\n"
+      "    INDEX 01 00:00:00\n"
+      "  TRACK 02 AUDIO\n"
+      "    TITLE \"Finale\"\n"
+      "    INDEX 01 03:30:00\n";
+  const uint64_t pid = pl_mgr.import_from_text("Cue Album", "album.cue", cue_text, "/music");
+  CHECK(pid > 0);
+  const auto *orig_pl = pl_mgr.find_playlist(pid);
+  CHECK(orig_pl != nullptr && orig_pl->tracks.size() == 2);
+  CHECK(store.save_atomic(state_path.string(), &pl_mgr));
+
+  /* Reload into fresh store + manager and verify CUE subtracks survive */
+  koral::LibraryStore reloaded_store;
+  koral::PlaylistCueManager reloaded_mgr(&reloaded_store);
+  CHECK(reloaded_store.load_atomic(state_path.string(), &reloaded_mgr));
+  CHECK(reloaded_mgr.playlists().size() == 1);
+  const auto *rpl = reloaded_mgr.find_playlist(pid);
+  CHECK(rpl != nullptr && rpl->name == "Cue Album" && rpl->tracks.size() == 2);
+  CHECK(rpl->tracks[0].title == "Opening" && rpl->tracks[0].source == koral::SourceType::CueSubtrack);
+  CHECK(rpl->tracks[1].title == "Finale" && rpl->tracks[1].start_ms == 210000);
+  CHECK(rpl->tracks[0].end_ms == 210000);
+
+  /* Verify next_playlist_id_ advances beyond restored id */
+  const uint64_t pid2 = reloaded_mgr.create_playlist("Second");
+  CHECK(pid2 > pid);
+
+  /* Verify failed load (kMaxStateLines) preserves existing pl_mgr playlists */
+  const fs::path bad_state = base_dir / "bad.state";
+  {
+    std::ofstream ofs(bad_state, std::ios::binary | std::ios::trunc);
+    ofs << "KORAL_NATIVE_STATE\t1\t1\t1\n";
+    for (int i = 0; i < 500005; ++i) ofs << "BAD\n";
+  }
+  CHECK(!reloaded_store.load_atomic(bad_state.string(), &reloaded_mgr));
+  CHECK(reloaded_mgr.playlists().size() == 2);
+
+  fs::remove_all(base_dir, ec);
+}
+
 int main() {
   test_phazor_eq_and_headroom();
   test_bs2b_and_replaygain_and_bitperfect();
@@ -1481,7 +1535,8 @@ int main() {
   test_p1_1_reconfigure_guard_and_ring_capacity();
   test_p3_1_p3_2_true_peak_fir_and_k_weighting();
   test_p3_3_p3_4_curves_and_dsp_response();
-  std::cout << "ALL 27 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+  test_p2_3_cue_playlist_persistence();
+  std::cout << "ALL 28 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
   return 0;
 }
 

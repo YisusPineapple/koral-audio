@@ -69,8 +69,8 @@ public:
   LibraryRepairReport repair_and_relocate(const std::unordered_map<std::string, std::string> &available_files_by_name);
 
   /* 100% offline atomic persistence (temp file + fsync + rename + backup rotation) */
-  bool save_atomic(const std::string &state_file_path) const;
-  bool load_atomic(const std::string &state_file_path);
+  bool save_atomic(const std::string &state_file_path, const PlaylistCueManager *pl_mgr = nullptr) const;
+  bool load_atomic(const std::string &state_file_path, PlaylistCueManager *pl_mgr = nullptr);
 
 private:
   void rebuild_indexes();
