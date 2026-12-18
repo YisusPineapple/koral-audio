@@ -1,7 +1,7 @@
 From ba27236a0192dab1f8ed359f23ff6054173a6bb8 Mon Sep 17 00:00:00 2001
 From: Koral Corrections Agent <koral-agent@local>
 Date: Fri, 18 Dec 2026 20:38:12 +0000
-Subject: [PATCH 2/2] feat(penryn,android,opus): full Penryn flags,
+Subject: [PATCH 2/3] feat(penryn,android,opus): full Penryn flags,
  --list-devices/--device, optional opusfile and real MediaService queue
 
 ---
