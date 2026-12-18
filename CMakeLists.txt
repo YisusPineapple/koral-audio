@@ -74,7 +74,7 @@ set_target_properties(koral_third_party PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(koral_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/core_cpp/include
 )
-target_include_directories(koral_core PRIVATE
+target_include_directories(koral_core SYSTEM PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 target_link_libraries(koral_core PUBLIC phazor_ng PRIVATE koral_third_party)

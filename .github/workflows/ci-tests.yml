@@ -5,7 +5,7 @@ permissions:
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, "correcciones/**" ]
   pull_request:
   workflow_dispatch:
 
@@ -51,7 +51,7 @@ jobs:
             ${{ matrix.cmake_flags }}
           cmake --build build-ci -j"$(nproc)"
 
-      - name: Run All 20 Native Test Suites + Benchmark + Low-Spec Smoke Check
+      - name: Run All 29 Native Test Suites + Benchmark + Low-Spec Smoke Check
         env:
           ASAN_OPTIONS: detect_leaks=1
         run: |
