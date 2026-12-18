@@ -21,24 +21,34 @@ jobs:
             cc: gcc
             cxx: g++
             profile: asan-ubsan
+            extra_pkgs: ""
+            check_penryn: false
             cmake_flags: "-DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror' -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror'"
           - compiler: clang
             cc: clang
             cxx: clang++
             profile: asan-ubsan
+            extra_pkgs: ""
+            check_penryn: false
             cmake_flags: "-DCMAKE_CXX_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror' -DCMAKE_C_FLAGS='-fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror'"
           - compiler: gcc
             cc: gcc
             cxx: g++
             profile: penryn-ssse3-low-spec
+            extra_pkgs: ""
+            check_penryn: true
             cmake_flags: "-DKORAL_ARCH_PENRYN_SAFE=ON -DKORAL_LOW_SPEC_BUILD=ON"
-
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+            profile: opus-enabled
+            extra_pkgs: "pkg-config libopusfile-dev"
+            check_penryn: false
+            cmake_flags: "-DKORAL_ENABLE_OPUS=ON"
     steps:
       - uses: actions/checkout@v4
-
       - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
-
+        run: sudo apt-get update && sudo apt-get install -y cmake ninja-build clang ${{ matrix.extra_pkgs }}
       - name: Configure & Build Koral Core
         env:
           CC: ${{ matrix.cc }}
@@ -50,7 +60,16 @@ jobs:
             -DKORAL_BUILD_BENCH=ON \
             ${{ matrix.cmake_flags }}
           cmake --build build-ci -j"$(nproc)"
-
+      - name: Verify Penryn binary has no AVX or SSE4 instructions
+        if: matrix.check_penryn
+        run: |
+          hits="$(objdump -d build-ci/koral_linux | grep -iE '\b(vmov|vadd|vmul|vfm|roundps|blendps|pmulld|pblend|dpps|pextrd|pinsrd|pcmpestri|pcmpistri|crc32)\b' || true)"
+          if [ -n "$hits" ]; then
+            echo "ERROR: Found AVX/SSE4 instructions in Penryn-safe build:"
+            echo "$hits" | head -n 20
+            exit 1
+          fi
+          echo "OK: Zero AVX/SSE4 instructions detected in koral_linux."
       - name: Run All 29 Native Test Suites + Benchmark + Low-Spec Smoke Check
         env:
           ASAN_OPTIONS: detect_leaks=1
@@ -58,3 +77,6 @@ jobs:
           ctest --test-dir build-ci --output-on-failure
           ./build-ci/koral_bench
           ./build-ci/koral_linux --low-spec --skin studio_dark --viewport 640x480 --mpris2-status
+          ./build-ci/koral_linux --list-devices || true
+          python3 -c "import wave, struct, math; w=wave.open('/tmp/ci_test.wav','w'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(b''.join(struct.pack('<hh', int(10000*math.sin(2*math.pi*440*i/48000)), int(10000*math.sin(2*math.pi*440*i/48000))) for i in range(4800))); w.close()"
+          ./build-ci/koral_linux --decode-check /tmp/ci_test.wav
