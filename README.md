@@ -6,17 +6,17 @@
 
 ### Qué funciona hoy (verificado en este entorno con `gcc`/`g++` 12.2.0)
 - **Motor DSP en C17 (`engine_c/`, `phazor_ng`)**: EQ paramétrico de 10 y 31 bandas, ReplayGain, curvas de transición, crossfeed BS2B y limitador. `phazor_render_frames` no asigna memoria en el heap.
-- **Núcleo C++17/C++20 (`core_cpp/`)**: `LibraryStore` con generador único de IDs, deduplicación por ruta/identidad, índice `id_to_index_` O(1), fallo explícito al llegar a `kMaxStateLines` y `save_atomic` con `::fsync` POSIX; parsers de `.cue`, `.lrc`/`.elrc`/`.srlc`, `.m3u8`/`.pls`/`.xspf`, cola, listas inteligentes, analítica offline y escáner de silencio en segundo plano.
+- **Núcleo C++17/C++20 (`core_cpp/`)**: `LibraryStore` con generador único de IDs, deduplicación por ruta/identidad, índice `id_to_index_` O(1), fallo explícito al llegar a `kMaxStateLines` y `save_atomic` con `::fsync` POSIX; `LoudnessAnalyzer` con **True Peak FIR polifásico 4×** (**P3.1**) y **K-weighting ITU-R BS.1770-4** (**P3.2**); parsers de `.cue`, `.lrc`/`.elrc`/`.srlc`, `.m3u8`/`.pls`/`.xspf`, cola, listas inteligentes, analítica offline y escáner de silencio en segundo plano.
+- **Concurrencia del anillo SPSC (`phazor_ng`)**: índices `read_pos`, `write_pos`, `eos`, `state` y `frames_rendered` atómicos C11 (`acquire`/`release`), sin `count` compartido ni `malloc`/mutex/I/O en push/render (**P1.1**, verificado con ThreadSanitizer). Los setters de DSP/config y `crossfade_into_next` siguen requiriendo sincronización externa.
 - **CLI de diagnóstico Linux (`linux/`)**: escaneo offline de carpetas (incluidos `.cue`), inspección de cabeceras y diagnóstico.
-- **Pruebas unitarias (`tests/test_suite.cpp`)**: 24 suites nativas verificadas con macro `CHECK` activa incluso bajo `-O2 -DNDEBUG` (pasa también la prueba de mutación `CHECK(false)` en Release).
+- **Pruebas unitarias (`tests/test_suite.cpp`)**: 27 suites nativas verificadas con macro `CHECK` activa incluso bajo `-O2 -DNDEBUG` (incluye H1/True Peak FIR 4×, H2/K-weighting BS.1770-4, curva `EQUAL_POWER`, respuesta en frecuencia EQ/BS2B y guardia P1.1).
 
 ### Qué NO existe todavía (planificado / pendiente)
 - **Decodificación de archivos de audio**: planificada en Fase 1 con `dr_wav`, `dr_flac`, `dr_mp3`, `stb_vorbis` y `libopus` (decisión §8.1). `AAC/M4A`, `AC-4`, `DSD`, `TrueHD` y `Opus` multicanal quedan **sin soporte** en esta fase.
 - **Salida de audio a dispositivo**: planificada con `miniaudio` (`ma_device`) en Linux y Android (decisión §8.2). PipeWire, ALSA, Oboe y AAudio son valores de enumeración sin backend real implementado.
-- **Concurrencia del anillo SPSC (`phazor_ng`)**: índices `read_pos`, `write_pos`, `eos`, `state` y `frames_rendered` atómicos C11 (`acquire`/`release`), sin `count` compartido ni `malloc`/mutex/I/O en push/render (**P1.1**, verificado con ThreadSanitizer). Los setters de DSP/config y `crossfade_into_next` siguen requiriendo sincronización externa.
 - **Reproducción real en Linux y Android**: pendiente (**P0.3** y **P0.4**). La app Android usa una cola de demostración (`DemoQueueTrack`).
 - **MPRIS2, SDL3, FFmpeg, SQLite y empaquetado `.kskin` ZIP**: no implementados. `core_cpp/schema.sql` se movió a `docs/future/schema.sql` (decisión §8.3). El formato `.kskin` actual es texto plano `clave=valor`.
-- **True Peak 4× y K-weighting EBU R128**: pendientes (**P3.1** y **P3.2**). Actualmente la interpolación lineal 4× coincide con el *sample peak*, y `LoudnessAnalyzer` aplica gating pero **no** K-weighting (LUFS no conformes).
+- **Setters DSP/config lock-free (`phazor_ng`)**: los cambios de EQ/BS2B/config y `crossfade_into_next` aún requieren sincronización externa (`nativeRenderAudio` ya usa snapshot atómico sin mutex, **P1.2**; compilación JNI no verificable en este entorno).
 
 ## Compilación (Linux, desde la raíz del repositorio)
 

@@ -1304,6 +1304,155 @@ static void test_p1_1_reconfigure_guard_and_ring_capacity() {
   phazor_destroy(ctx);
 }
 
+static void test_p3_1_p3_2_true_peak_fir_and_k_weighting() {
+  /* P3.1 / H1: fs/4 sine at phase pi/4 has sample_peak = 0.707107 and inter-sample true_peak ~ 1.0 */
+  const double kPi = 3.14159265358979323846;
+  const size_t n_h1 = 480;
+  std::vector<float> h1_pcm(n_h1 * 2, 0.0f);
+  for (size_t i = 0; i < n_h1; ++i) {
+    float v = static_cast<float>(std::sin(2.0 * kPi * 0.25 * static_cast<double>(i) + kPi / 4.0));
+    h1_pcm[i * 2 + 0] = v;
+    h1_pcm[i * 2 + 1] = v;
+  }
+  koral::ReplayGainConfig tp_cfg;
+  tp_cfg.compute_true_peak_4x = true;
+  auto h1_res = koral::LoudnessAnalyzer::analyze_track(h1_pcm.data(), n_h1, 48000, 2, tp_cfg);
+  std::cout << "[P3.1] H1 fs/4 pi/4: sample_peak=" << h1_res.sample_peak
+            << " true_peak=" << h1_res.true_peak
+            << " dBTP=" << h1_res.true_peak_dbtp << "\n";
+  CHECK(std::abs(h1_res.sample_peak - 0.707107f) < 0.002f);
+  CHECK(h1_res.true_peak >= 0.98f && h1_res.true_peak <= 1.05f);
+  CHECK(h1_res.true_peak_dbtp >= -0.2f && h1_res.true_peak_dbtp <= 0.45f);
+
+  /* P3.2 / H2: ITU-R BS.1770-4 K-weighting at 48 kHz */
+  auto make_stereo_sine = [&](double freq_hz, uint32_t sr, size_t frames) {
+    std::vector<float> pcm(frames * 2, 0.0f);
+    for (size_t i = 0; i < frames; ++i) {
+      float v = static_cast<float>(std::sin(2.0 * kPi * freq_hz * static_cast<double>(i) / static_cast<double>(sr)));
+      pcm[i * 2 + 0] = v;
+      pcm[i * 2 + 1] = v;
+    }
+    return pcm;
+  };
+  auto pcm_100 = make_stereo_sine(100.0, 48000, 48000);
+  auto pcm_997 = make_stereo_sine(997.0, 48000, 48000);
+  auto pcm_4k = make_stereo_sine(4000.0, 48000, 48000);
+  auto r100 = koral::LoudnessAnalyzer::analyze_track(pcm_100.data(), 48000, 48000, 2, tp_cfg);
+  auto r997 = koral::LoudnessAnalyzer::analyze_track(pcm_997.data(), 48000, 48000, 2, tp_cfg);
+  auto r4k = koral::LoudnessAnalyzer::analyze_track(pcm_4k.data(), 48000, 48000, 2, tp_cfg);
+  std::cout << "[P3.2] 48kHz LUFS: 100Hz=" << r100.integrated_lufs
+            << " 997Hz=" << r997.integrated_lufs
+            << " 4kHz=" << r4k.integrated_lufs << "\n";
+  /* 997 Hz stereo amp=1.0 should read ~0.00 LUFS under BS.1770-4 K-weighting */
+  CHECK(std::abs(r997.integrated_lufs - 0.0f) < 0.2f);
+  /* K-weighting attenuates 100 Hz relative to 997 Hz (~-1.82 dB) and boosts 4 kHz (~+3.28 dB) */
+  CHECK((r997.integrated_lufs - r100.integrated_lufs) > 1.2f);
+  CHECK((r4k.integrated_lufs - r997.integrated_lufs) > 2.5f);
+
+  /* Analytical K-weighting path at 44.1 kHz */
+  auto pcm_997_44k = make_stereo_sine(997.0, 44100, 44100);
+  auto r997_44k = koral::LoudnessAnalyzer::analyze_track(pcm_997_44k.data(), 44100, 44100, 2, tp_cfg);
+  CHECK(std::abs(r997_44k.integrated_lufs - 0.0f) < 0.25f);
+}
+
+static void test_p3_3_p3_4_curves_and_dsp_response() {
+  /* P3.3: Default transition curve is EQUAL_POWER and preserves energy */
+  phazor_config_t cfg{};
+  phazor_get_default_config(&cfg);
+  CHECK(cfg.crossfade_out_curve == PHAZOR_CURVE_EQUAL_POWER);
+  CHECK(cfg.crossfade_in_curve == PHAZOR_CURVE_EQUAL_POWER);
+  for (int i = 0; i <= 4; ++i) {
+    float t = static_cast<float>(i) * 0.25f;
+    float g_out = 0.0f, g_in = 0.0f;
+    phazor_eval_transition_gains(cfg.crossfade_out_curve, cfg.crossfade_in_curve, t, 2.0f, &g_out, &g_in);
+    CHECK(std::abs(g_out * g_out + g_in * g_in - 1.0f) < 1e-4f);
+  }
+
+  /* P3.4: Measure steady-state RMS response of Shelf / LP / HP biquads and BS2B crossfeed */
+  auto measure_eq_rms = [](phazor_filter_type_t type, double cutoff_hz, double gain_db, double tone_hz) {
+    const uint32_t sr = 48000;
+    const size_t frames = 4096;
+    phazor_ctx_t *ctx = phazor_create(sr, 2, PHAZOR_BACKEND_NULL_TEST);
+    CHECK(ctx != nullptr);
+    phazor_eq_config_t eq{};
+    phazor_eq_get_default_config(&eq, 10);
+    eq.enabled = true;
+    eq.auto_headroom = false;
+    eq.active_bands = 15;
+    for (int b = 0; b < PHAZOR_EQ_MAX_BANDS; ++b) {
+      eq.ext_gains_db[b] = 0.0;
+      eq.ext_q[b] = 0.7071;
+      eq.ext_types[b] = PHAZOR_FILTER_PEAKING;
+    }
+    eq.ext_types[0] = type;
+    eq.ext_freqs_hz[0] = cutoff_hz;
+    eq.ext_gains_db[0] = gain_db;
+    eq.ext_q[0] = 0.7071;
+    phazor_set_eq(ctx, &eq);
+
+    std::vector<float> in(frames * 2), out(frames * 2);
+    const double kPi = 3.14159265358979323846;
+    for (size_t i = 0; i < frames; ++i) {
+      float v = 0.25f * static_cast<float>(std::sin(2.0 * kPi * tone_hz * static_cast<double>(i) / static_cast<double>(sr)));
+      in[i * 2 + 0] = v;
+      in[i * 2 + 1] = v;
+    }
+    CHECK(phazor_push_primary_pcm(ctx, in.data(), frames) == frames);
+    phazor_play(ctx);
+    CHECK(phazor_render_frames(ctx, out.data(), frames) == frames);
+    phazor_destroy(ctx);
+
+    double sq = 0.0;
+    const size_t start = frames / 2;
+    for (size_t i = start; i < frames; ++i) {
+      double s = out[i * 2];
+      sq += s * s;
+    }
+    return std::sqrt(sq / static_cast<double>(frames - start));
+  };
+
+  /* Low shelf +6 dB @ 150 Hz boosts 60 Hz relative to 4 kHz */
+  const double ls_low = measure_eq_rms(PHAZOR_FILTER_LOW_SHELF, 150.0, 6.0, 60.0);
+  const double ls_high = measure_eq_rms(PHAZOR_FILTER_LOW_SHELF, 150.0, 6.0, 4000.0);
+  CHECK(ls_low > ls_high * 1.6);
+
+  /* High shelf +6 dB @ 4 kHz boosts 8 kHz relative to 100 Hz */
+  const double hs_low = measure_eq_rms(PHAZOR_FILTER_HIGH_SHELF, 4000.0, 6.0, 100.0);
+  const double hs_high = measure_eq_rms(PHAZOR_FILTER_HIGH_SHELF, 4000.0, 6.0, 8000.0);
+  CHECK(hs_high > hs_low * 1.5);
+
+  /* Low-pass @ 1 kHz attenuates 8 kHz relative to 200 Hz */
+  const double lp_low = measure_eq_rms(PHAZOR_FILTER_LOW_PASS, 1000.0, 0.0, 200.0);
+  const double lp_high = measure_eq_rms(PHAZOR_FILTER_LOW_PASS, 1000.0, 0.0, 8000.0);
+  CHECK(lp_low > lp_high * 10.0);
+
+  /* High-pass @ 1 kHz attenuates 100 Hz relative to 4 kHz */
+  const double hp_low = measure_eq_rms(PHAZOR_FILTER_HIGH_PASS, 1000.0, 0.0, 100.0);
+  const double hp_high = measure_eq_rms(PHAZOR_FILTER_HIGH_PASS, 1000.0, 0.0, 4000.0);
+  CHECK(hp_high > hp_low * 10.0);
+
+  /* BS2B crossfeed feeds a hard-left 500 Hz tone into the right channel */
+  phazor_ctx_t *bs_ctx = phazor_create(48000, 2, PHAZOR_BACKEND_NULL_TEST);
+  CHECK(bs_ctx != nullptr);
+  phazor_bs2b_config_t bs2b{PHAZOR_BS2B_DEFAULT, 0, 0};
+  phazor_set_bs2b(bs_ctx, &bs2b);
+  std::vector<float> left_only(2048 * 2, 0.0f), bs_out(2048 * 2, 0.0f);
+  const double kPi = 3.14159265358979323846;
+  for (size_t i = 0; i < 2048; ++i) {
+    left_only[i * 2 + 0] = 0.5f * static_cast<float>(std::sin(2.0 * kPi * 500.0 * static_cast<double>(i) / 48000.0));
+  }
+  CHECK(phazor_push_primary_pcm(bs_ctx, left_only.data(), 2048) == 2048);
+  phazor_play(bs_ctx);
+  CHECK(phazor_render_frames(bs_ctx, bs_out.data(), 2048) == 2048);
+  phazor_destroy(bs_ctx);
+  double r_sq = 0.0, l_sq = 0.0;
+  for (size_t i = 1024; i < 2048; ++i) {
+    l_sq += bs_out[i * 2 + 0] * bs_out[i * 2 + 0];
+    r_sq += bs_out[i * 2 + 1] * bs_out[i * 2 + 1];
+  }
+  CHECK(r_sq > 1e-4 && l_sq > r_sq);
+}
+
 int main() {
   test_phazor_eq_and_headroom();
   test_bs2b_and_replaygain_and_bitperfect();
@@ -1330,7 +1479,9 @@ int main() {
   test_p1_5_max_state_lines_preserves_state_and_bak();
   test_p2_4_save_atomic_posix_fsync_and_cleanup();
   test_p1_1_reconfigure_guard_and_ring_capacity();
-  std::cout << "ALL 25 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+  test_p3_1_p3_2_true_peak_fir_and_k_weighting();
+  test_p3_3_p3_4_curves_and_dsp_response();
+  std::cout << "ALL 27 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
   return 0;
 }
 
