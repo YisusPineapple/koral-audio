@@ -1,5 +1,8 @@
 name: Build Koral Audio Android (All ABIs, Split APKs, Universal APK & AAB)
 
+permissions:
+  contents: read
+
 on:
   push:
     tags: [ "v*" ]
