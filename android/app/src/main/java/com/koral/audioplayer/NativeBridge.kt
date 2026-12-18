@@ -59,4 +59,10 @@ object NativeBridge {
         oboeSharingMode: Int,
         androidBurstFrames: Int
     ): Boolean
+    external fun nativePlayFile(filePath: String): Boolean
+    external fun nativePausePlayback()
+    external fun nativeResumePlayback()
+    external fun nativeStopPlayback()
+    external fun nativeSeekFrame(frameIndex: Long): Boolean
+    external fun nativeIsPlaying(): Boolean
 }

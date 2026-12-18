@@ -1,4 +1,6 @@
 #include "phazor_ng.h"
+#include "koral/audio_decoder.hpp"
+#include "koral/audio_output.hpp"
 #include "koral/codec_registry.hpp"
 #include "koral/layout_engine.hpp"
 #include "koral/library_store.hpp"
@@ -12,6 +14,8 @@
 #include <jni.h>
 #include <memory>
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <sstream>
@@ -26,11 +30,42 @@ struct AndroidRuntime {
   phazor_ctx_t *audio = nullptr;
   std::atomic<phazor_ctx_t *> audio_snapshot{nullptr};
   std::atomic<uint32_t> active_renders{0};
+  koral::AudioOutputDevice output_device;
+  std::unique_ptr<koral::AudioDecoder> decoder;
+  std::thread decode_thread;
+  std::atomic<bool> decode_stop{false};
+  std::atomic<int64_t> pending_seek_frame{-1};
+  std::atomic<bool> playing_flag{false};
+  phazor_perf_mode_t perf_mode = PHAZOR_PERF_BALANCED;
   koral::LibraryStore store;
   koral::PlaylistCueManager playlist_mgr;
   koral::QueueController queue;
   std::string state_path;
 };
+
+void stop_playback_locked(AndroidRuntime &rt) {
+  rt.decode_stop.store(true, std::memory_order_release);
+  if (rt.decode_thread.joinable()) {
+    rt.decode_thread.join();
+  }
+  rt.output_device.stop();
+  rt.decoder.reset();
+  rt.playing_flag.store(false, std::memory_order_release);
+  rt.pending_seek_frame.store(-1, std::memory_order_release);
+  if (rt.audio) {
+    phazor_stop(rt.audio, false);
+  }
+}
+
+void destroy_audio_locked(AndroidRuntime &rt) {
+  if (!rt.audio) return;
+  rt.audio_snapshot.store(nullptr, std::memory_order_seq_cst);
+  while (rt.active_renders.load(std::memory_order_seq_cst) != 0) {
+    std::this_thread::yield();
+  }
+  phazor_destroy(rt.audio);
+  rt.audio = nullptr;
+}
 
 AndroidRuntime &runtime() {
   static AndroidRuntime rt;
@@ -53,20 +88,15 @@ Java_com_koral_audioplayer_NativeBridge_nativeInitWithProfile(
   rt.state_path = std::string(c_dir) + "/library.state";
   env->ReleaseStringUTFChars(stateDir, c_dir);
 
-  if (rt.audio) {
-    rt.audio_snapshot.store(nullptr, std::memory_order_seq_cst);
-    while (rt.active_renders.load(std::memory_order_seq_cst) != 0) {
-      std::this_thread::yield();
-    }
-    phazor_destroy(rt.audio);
-    rt.audio = nullptr;
-  }
+  stop_playback_locked(rt);
+  destroy_audio_locked(rt);
   uint32_t safe_sr = (sampleRate >= 8000 && sampleRate <= 384000) ? static_cast<uint32_t>(sampleRate) : 48000;
   phazor_perf_mode_t mode = (lowSpec == JNI_TRUE) ? PHAZOR_PERF_LOW_SPEC : PHAZOR_PERF_BALANCED;
+  rt.perf_mode = mode;
   rt.audio = phazor_create_with_profile(
       safe_sr,
       2,
-      PHAZOR_BACKEND_OBOE,
+      PHAZOR_BACKEND_MINIAUDIO,
       mode);
   rt.audio_snapshot.store(rt.audio, std::memory_order_release);
   rt.store.load_atomic(rt.state_path, &rt.playlist_mgr);
@@ -85,14 +115,8 @@ Java_com_koral_audioplayer_NativeBridge_nativeShutdown(JNIEnv *, jobject) {
   if (!rt.state_path.empty()) {
     rt.store.save_atomic(rt.state_path, &rt.playlist_mgr);
   }
-  if (rt.audio) {
-    rt.audio_snapshot.store(nullptr, std::memory_order_seq_cst);
-    while (rt.active_renders.load(std::memory_order_seq_cst) != 0) {
-      std::this_thread::yield();
-    }
-    phazor_destroy(rt.audio);
-    rt.audio = nullptr;
-  }
+  stop_playback_locked(rt);
+  destroy_audio_locked(rt);
 }
 
 JNIEXPORT void JNICALL
@@ -420,6 +444,118 @@ Java_com_koral_audioplayer_NativeBridge_nativeReconfigureBuffers(
   params.android_mmap_burst_frames = androidBurstFrames > 0 ? static_cast<uint32_t>(androidBurstFrames) : 128U;
 
   return phazor_reconfigure_buffers(rt.audio, &params) ? JNI_TRUE : JNI_FALSE;
+}
+
+
+JNIEXPORT jboolean JNICALL
+Java_com_koral_audioplayer_NativeBridge_nativePlayFile(JNIEnv *env, jobject, jstring filePath) {
+  if (!filePath) return JNI_FALSE;
+  const char *c_path = env->GetStringUTFChars(filePath, nullptr);
+  if (!c_path) return JNI_FALSE;
+  std::string path(c_path);
+  env->ReleaseStringUTFChars(filePath, c_path);
+
+  auto opened = koral::open_audio_decoder(path);
+  if (!opened.decoder) return JNI_FALSE;
+  const auto info = opened.decoder->info();
+  if (info.channels == 0 || info.channels > PHAZOR_MAX_CHANNELS || info.sample_rate == 0) {
+    return JNI_FALSE;
+  }
+
+  auto &rt = runtime();
+  std::lock_guard<std::mutex> lock(rt.mu);
+  stop_playback_locked(rt);
+  destroy_audio_locked(rt);
+
+  rt.audio = phazor_create_with_profile(
+      info.sample_rate, info.channels, PHAZOR_BACKEND_MINIAUDIO, rt.perf_mode);
+  if (!rt.audio) return JNI_FALSE;
+  rt.audio_snapshot.store(rt.audio, std::memory_order_release);
+  rt.decoder = std::move(opened.decoder);
+
+  phazor_play(rt.audio);
+  std::string dev_err;
+  const uint32_t period = (rt.perf_mode == PHAZOR_PERF_LOW_SPEC) ? 1024U : 512U;
+  if (!rt.output_device.start(rt.audio, info.sample_rate, info.channels, period, &dev_err)) {
+    phazor_stop(rt.audio, false);
+    rt.decoder.reset();
+    return JNI_FALSE;
+  }
+
+  rt.decode_stop.store(false, std::memory_order_release);
+  rt.pending_seek_frame.store(-1, std::memory_order_release);
+  rt.playing_flag.store(true, std::memory_order_release);
+
+  phazor_ctx_t *ctx = rt.audio;
+  koral::AudioDecoder *dec = rt.decoder.get();
+  const uint8_t ch = info.channels;
+  rt.decode_thread = std::thread([&rt, ctx, dec, ch]() {
+    constexpr size_t kChunk = 2048;
+    std::vector<float> buf(kChunk * ch);
+    while (!rt.decode_stop.load(std::memory_order_acquire)) {
+      const int64_t seek_req = rt.pending_seek_frame.exchange(-1, std::memory_order_acq_rel);
+      if (seek_req >= 0) {
+        dec->seek_frame(static_cast<uint64_t>(seek_req));
+      }
+      const size_t got = dec->read_frames_f32(buf.data(), kChunk);
+      if (got == 0) {
+        phazor_mark_primary_eos(ctx, false);
+        break;
+      }
+      size_t pushed = 0;
+      while (pushed < got && !rt.decode_stop.load(std::memory_order_acquire)) {
+        const size_t n = phazor_push_primary_pcm(ctx, buf.data() + pushed * ch, got - pushed);
+        if (n == 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } else {
+          pushed += n;
+        }
+      }
+    }
+    rt.playing_flag.store(false, std::memory_order_release);
+  });
+  return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_koral_audioplayer_NativeBridge_nativePausePlayback(JNIEnv *, jobject) {
+  auto &rt = runtime();
+  std::lock_guard<std::mutex> lock(rt.mu);
+  if (rt.audio) {
+    phazor_pause(rt.audio, true);
+    rt.playing_flag.store(false, std::memory_order_release);
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_com_koral_audioplayer_NativeBridge_nativeResumePlayback(JNIEnv *, jobject) {
+  auto &rt = runtime();
+  std::lock_guard<std::mutex> lock(rt.mu);
+  if (rt.audio) {
+    phazor_play(rt.audio);
+    rt.playing_flag.store(true, std::memory_order_release);
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_com_koral_audioplayer_NativeBridge_nativeStopPlayback(JNIEnv *, jobject) {
+  auto &rt = runtime();
+  std::lock_guard<std::mutex> lock(rt.mu);
+  stop_playback_locked(rt);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_koral_audioplayer_NativeBridge_nativeSeekFrame(JNIEnv *, jobject, jlong frameIndex) {
+  if (frameIndex < 0) return JNI_FALSE;
+  auto &rt = runtime();
+  if (!rt.playing_flag.load(std::memory_order_acquire)) return JNI_FALSE;
+  rt.pending_seek_frame.store(static_cast<int64_t>(frameIndex), std::memory_order_release);
+  return JNI_TRUE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_koral_audioplayer_NativeBridge_nativeIsPlaying(JNIEnv *, jobject) {
+  return runtime().playing_flag.load(std::memory_order_acquire) ? JNI_TRUE : JNI_FALSE;
 }
 
 } // extern "C"

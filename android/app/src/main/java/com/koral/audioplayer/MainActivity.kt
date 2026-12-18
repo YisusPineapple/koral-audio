@@ -30,11 +30,14 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
+import java.util.concurrent.Executors
 
 class MainActivity : ComponentActivity() {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var mediaController: MediaController? = null
 
+    private val nativeLifecycleExecutor = Executors.newSingleThreadExecutor()
+    private var trackCount by mutableStateOf(0)
     private var nowPlayingTitle by mutableStateOf("Fragments of Time (24-bit Master)")
     private var nowPlayingPlaying by mutableStateOf(false)
 
@@ -44,14 +47,23 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestOnlyEssentialPermissions()
-        NativeBridge.nativeInit(filesDir.absolutePath, 48000)
+        val stateDir = filesDir.absolutePath
+        nativeLifecycleExecutor.execute {
+            NativeBridge.nativeInit(stateDir, 48000)
+            val count = NativeBridge.nativeTrackCount()
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) {
+                    trackCount = count
+                }
+            }
+        }
 
         val emblemSpec = NativeBridge.nativeGetEmblemSpec("resonance_prism")
 
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 KoralOfflineScreen(
-                    trackCount = NativeBridge.nativeTrackCount(),
+                    trackCount = trackCount,
                     emblemSpec = emblemSpec,
                     nowPlayingTitle = nowPlayingTitle,
                     isPlaying = nowPlayingPlaying,
@@ -127,7 +139,10 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        NativeBridge.nativeShutdown()
+        nativeLifecycleExecutor.execute {
+            NativeBridge.nativeShutdown()
+        }
+        nativeLifecycleExecutor.shutdown()
         super.onDestroy()
     }
 }
