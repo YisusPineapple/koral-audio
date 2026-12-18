@@ -12,21 +12,38 @@ static std::string to_lower(std::string s) {
   return s;
 }
 
-static bool ci_contains(const std::string &haystack, const std::string &needle) {
-  if (needle.empty()) return true;
-  return to_lower(haystack).find(to_lower(needle)) != std::string::npos;
+enum class SmartFieldId { Unknown, Artist, Album, Title, Genre, Date, Folder, Ext };
+
+static SmartFieldId parse_field_id(const std::string &f) {
+  std::string lf = to_lower(f);
+  if (lf == "artist") return SmartFieldId::Artist;
+  if (lf == "album") return SmartFieldId::Album;
+  if (lf == "title") return SmartFieldId::Title;
+  if (lf == "genre") return SmartFieldId::Genre;
+  if (lf == "date" || lf == "year") return SmartFieldId::Date;
+  if (lf == "folder") return SmartFieldId::Folder;
+  if (lf == "ext" || lf == "extension") return SmartFieldId::Ext;
+  return SmartFieldId::Unknown;
 }
 
-static std::string field_value(const Track &t, const std::string &f) {
-  std::string lf = to_lower(f);
-  if (lf == "artist") return t.artist;
-  if (lf == "album") return t.album;
-  if (lf == "title") return t.title;
-  if (lf == "genre") return t.genre;
-  if (lf == "date" || lf == "year") return t.date;
-  if (lf == "folder") return t.folder;
-  if (lf == "ext" || lf == "extension") return t.extension;
-  return "";
+static const std::string &field_value(const Track &t, SmartFieldId fid) {
+  static const std::string kEmpty;
+  switch (fid) {
+    case SmartFieldId::Artist: return t.artist;
+    case SmartFieldId::Album: return t.album;
+    case SmartFieldId::Title: return t.title;
+    case SmartFieldId::Genre: return t.genre;
+    case SmartFieldId::Date: return t.date;
+    case SmartFieldId::Folder: return t.folder;
+    case SmartFieldId::Ext: return t.extension;
+    case SmartFieldId::Unknown: return kEmpty;
+  }
+  return kEmpty;
+}
+
+static bool ci_contains_lower(const std::string &haystack, const std::string &lower_needle) {
+  if (lower_needle.empty()) return true;
+  return to_lower(haystack).find(lower_needle) != std::string::npos;
 }
 
 std::vector<const Track *> SmartPlaylistEngine::evaluate(const SmartPlaylistSpec &spec,
@@ -56,28 +73,38 @@ std::vector<const Track *> SmartPlaylistEngine::evaluate(const SmartPlaylistSpec
           if (t.loved && !t.missing) add_unique(t);
         }
         break;
-      case SmartOp::SourceArtist:
+      case SmartOp::SourceArtist: {
+        const std::string lower_val = to_lower(rule.value);
         pool.clear();
         seen.clear();
         for (const auto &t : library) {
-          if (ci_contains(t.artist, rule.value) && !t.missing) add_unique(t);
+          if (ci_contains_lower(t.artist, lower_val) && !t.missing) add_unique(t);
         }
         break;
-      case SmartOp::AddGenre:
+      }
+      case SmartOp::AddGenre: {
+        const std::string lower_val = to_lower(rule.value);
         for (const auto &t : library) {
-          if (ci_contains(t.genre, rule.value) && !t.missing) add_unique(t);
+          if (ci_contains_lower(t.genre, lower_val) && !t.missing) add_unique(t);
         }
         break;
-      case SmartOp::FilterEquals:
+      }
+      case SmartOp::FilterEquals: {
+        const SmartFieldId fid = parse_field_id(rule.field);
+        const std::string lower_val = to_lower(rule.value);
         pool.erase(std::remove_if(pool.begin(), pool.end(), [&](const Track *t) {
-          return to_lower(field_value(*t, rule.field)) != to_lower(rule.value);
+          return to_lower(field_value(*t, fid)) != lower_val;
         }), pool.end());
         break;
-      case SmartOp::FilterContains:
+      }
+      case SmartOp::FilterContains: {
+        const SmartFieldId fid = parse_field_id(rule.field);
+        const std::string lower_val = to_lower(rule.value);
         pool.erase(std::remove_if(pool.begin(), pool.end(), [&](const Track *t) {
-          return !ci_contains(field_value(*t, rule.field), rule.value);
+          return !ci_contains_lower(field_value(*t, fid), lower_val);
         }), pool.end());
         break;
+      }
       case SmartOp::FilterMinRating:
         pool.erase(std::remove_if(pool.begin(), pool.end(), [&](const Track *t) {
           return static_cast<int64_t>(t->rating) < rule.num_value;

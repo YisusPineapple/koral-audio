@@ -98,7 +98,18 @@ DesktopEnvironmentInfo detect_linux_desktop_env() {
 LinuxPaths resolve_xdg_paths(const char *argv0, bool force_portable) {
   LinuxPaths p;
   if (force_portable) {
-    fs::path exe_dir = fs::weakly_canonical(argv0).parent_path();
+    std::error_code exe_ec;
+    fs::path exe_path;
+#ifdef __linux__
+    exe_path = fs::read_symlink("/proc/self/exe", exe_ec);
+    if (exe_ec || exe_path.empty()) {
+      exe_ec.clear();
+      exe_path = fs::weakly_canonical(argv0, exe_ec);
+    }
+#else
+    exe_path = fs::weakly_canonical(argv0, exe_ec);
+#endif
+    fs::path exe_dir = exe_path.empty() ? fs::current_path(exe_ec) : exe_path.parent_path();
     p.config_dir = exe_dir / "portable_data" / "config";
     p.data_dir = exe_dir / "portable_data" / "data";
     p.cache_dir = exe_dir / "portable_data" / "cache";
