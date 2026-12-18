@@ -38,7 +38,7 @@ class MainActivity : ComponentActivity() {
 
     private val nativeLifecycleExecutor = Executors.newSingleThreadExecutor()
     private var trackCount by mutableStateOf(0)
-    private var nowPlayingTitle by mutableStateOf("Fragments of Time (24-bit Master)")
+    private var nowPlayingTitle by mutableStateOf("Sin pista cargada")
     private var nowPlayingPlaying by mutableStateOf(false)
 
     private val requestMinimalPermissions =

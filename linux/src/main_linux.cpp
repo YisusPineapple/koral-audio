@@ -153,6 +153,8 @@ int main(int argc, char **argv) {
   bool software_render = false;
   bool mpris2_status = false;
   bool notify_test = false;
+  bool list_devices = false;
+  int device_index = -1;
 #ifdef KORAL_LOW_SPEC_DEFAULT
   bool low_spec = true;
 #else
@@ -184,6 +186,10 @@ int main(int argc, char **argv) {
       probe_path = argv[++i];
     } else if (arg == "--decode-check" && i + 1 < argc) {
       decode_check_path = argv[++i];
+    } else if (arg == "--list-devices") {
+      list_devices = true;
+    } else if (arg == "--device" && i + 1 < argc) {
+      try { device_index = std::stoi(argv[++i]); } catch (...) { device_index = -1; }
     } else if (arg == "--play" && i + 1 < argc) {
       play_path = argv[++i];
     } else if (arg == "--skin" && i + 1 < argc) {
@@ -208,11 +214,26 @@ int main(int argc, char **argv) {
                 << "  --scan <dir>        Scan a local music directory offline (including .cue)\n"
                 << "  --probe <file>      Inspect codec, container, and decoder backend\n"
                 << "  --decode-check <f>  Decode audio file through phazor_ng (headless)\n"
+                << "  --list-devices      List playback devices detected by miniaudio\n"
                 << "  --play <file>       Play audio file via miniaudio + phazor_ng\n"
+                << "  --device <idx>      Select playback device index for --play\n"
                 << "  --mpris2-status     Print MPRIS2 D-Bus & desktop notification capabilities\n"
                 << "  --notify-test       Dispatch safe test desktop notification (if daemon present)\n";
       return 0;
     }
+  }
+
+  if (list_devices) {
+    std::string err;
+    auto devs = koral::AudioOutputDevice::list_playback_devices(&err);
+    if (devs.empty()) {
+      std::cout << "No playback devices available" << (err.empty() ? "" : (": " + err)) << "\n";
+      return err.empty() ? 0 : 1;
+    }
+    for (const auto &d : devs) {
+      std::cout << "[" << d.index << "] " << d.name << (d.is_default ? " (default)" : "") << "\n";
+    }
+    return 0;
   }
 
   if (!probe_path.empty()) {
@@ -308,7 +329,7 @@ int main(int argc, char **argv) {
     koral::AudioOutputDevice dev;
     std::string dev_err;
     phazor_play(ctx);
-    if (!dev.start(ctx, info.sample_rate, info.channels, low_spec ? 1024U : 512U, &dev_err)) {
+    if (!dev.start(ctx, info.sample_rate, info.channels, low_spec ? 1024U : 512U, &dev_err, device_index)) {
       std::cerr << "Audio output error: " << dev_err << "\n";
       phazor_destroy(ctx);
       return 1;

@@ -11,6 +11,7 @@ option(KORAL_BUILD_TESTS "Build native unit tests" ON)
 option(KORAL_BUILD_BENCH "Build low-spec performance benchmark" ON)
 option(KORAL_LOW_SPEC_BUILD "Optimize binary size and RAM for legacy/weak devices" OFF)
 option(KORAL_ARCH_PENRYN_SAFE "Target Penryn/Core2 x86_64 (SSE2/SSSE3, no AVX) e.g. Pentium E5800" OFF)
+option(KORAL_ENABLE_OPUS "Enable optional Opus decoding via system libopusfile" OFF)
 
 # 1. C17 Audio & DSP Engine (phazor_ng)
 add_library(phazor_ng STATIC
@@ -68,6 +69,9 @@ if(UNIX AND NOT APPLE)
 endif()
 if(NOT MSVC)
   target_compile_options(koral_third_party PRIVATE -w)
+  if(KORAL_ARCH_PENRYN_SAFE AND NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_compile_options(koral_third_party PRIVATE -march=core2 -mssse3 -mtune=generic)
+  endif()
 endif()
 set_target_properties(koral_third_party PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -78,6 +82,13 @@ target_include_directories(koral_core SYSTEM PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party
 )
 target_link_libraries(koral_core PUBLIC phazor_ng PRIVATE koral_third_party)
+if(KORAL_ENABLE_OPUS AND NOT ANDROID)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(OPUSFILE REQUIRED opusfile)
+  target_compile_definitions(koral_core PRIVATE KORAL_HAS_OPUSFILE=1)
+  target_include_directories(koral_core SYSTEM PRIVATE ${OPUSFILE_INCLUDE_DIRS})
+  target_link_libraries(koral_core PRIVATE ${OPUSFILE_LIBRARIES})
+endif()
 if(NOT ANDROID)
   find_package(Threads REQUIRED)
   target_link_libraries(koral_core PUBLIC Threads::Threads)
@@ -123,6 +134,9 @@ if(KORAL_BUILD_LINUX AND NOT ANDROID)
     linux/src/main_linux.cpp
   )
   target_link_libraries(koral_linux PRIVATE koral_core phazor_ng)
+  if(KORAL_ARCH_PENRYN_SAFE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_compile_options(koral_linux PRIVATE -march=core2 -mssse3 -mtune=generic)
+  endif()
 endif()
 
 # 5. Native Unit Test Suite
@@ -132,6 +146,9 @@ if(KORAL_BUILD_TESTS AND NOT ANDROID)
     tests/test_suite.cpp
   )
   target_link_libraries(koral_tests PRIVATE koral_core phazor_ng)
+  if(KORAL_ARCH_PENRYN_SAFE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_compile_options(koral_tests PRIVATE -march=core2 -mssse3 -mtune=generic)
+  endif()
   add_test(NAME koral_native_tests COMMAND koral_tests)
 endif()
 
@@ -141,6 +158,9 @@ if(KORAL_BUILD_BENCH AND NOT ANDROID)
     tests/bench_low_spec.cpp
   )
   target_link_libraries(koral_bench PRIVATE koral_core phazor_ng)
+  if(KORAL_ARCH_PENRYN_SAFE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    target_compile_options(koral_bench PRIVATE -march=core2 -mssse3 -mtune=generic)
+  endif()
 endif()
 
 # 7. Linux Install & CPack Packaging (DEB / RPM / TGZ / AppImage staging)

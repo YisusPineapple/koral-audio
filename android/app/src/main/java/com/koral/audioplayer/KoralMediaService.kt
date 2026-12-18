@@ -46,23 +46,47 @@ class KoralMediaService : MediaSessionService() {
         }
     }
 
-    private data class DemoQueueTrack(
+    private data class LocalQueueTrack(
         val id: String,
+        val path: String,
         val title: String,
         val artist: String,
         val album: String,
         val durationMs: Long
     )
 
-    private inner class OfflineQueuePlayer : SimpleBasePlayer(mainLooper) {
-        private val queue = listOf(
-            DemoQueueTrack("trk_1", "Fragments of Time (24-bit Master)", "Daft Punk · Todd Edwards", "Random Access Memories", 279_000L),
-            DemoQueueTrack("trk_2", "Sub-Zero Resonance", "Autechre · Gescom", "Signal Architecture", 312_000L),
-            DemoQueueTrack("trk_3", "Sakura Horizon", "Nujabes · Uyama Hiroto", "Spring Solitude", 238_000L)
+    private fun scanAppLocalAudioTracks(): MutableList<LocalQueueTrack> {
+        val supportedExts = setOf("wav", "wave", "flac", "mp3", "ogg", "oga")
+        val dirs = listOfNotNull(
+            java.io.File(filesDir, "music"),
+            getExternalFilesDir("music")
         )
-        private val favorites = mutableSetOf("trk_1")
+        val found = mutableListOf<LocalQueueTrack>()
+        for (dir in dirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            val files = dir.listFiles()?.sortedBy { it.name.lowercase() } ?: continue
+            for (f in files) {
+                if (!f.isFile) continue
+                if (f.extension.lowercase() !in supportedExts) continue
+                found += LocalQueueTrack(
+                    id = f.absolutePath,
+                    path = f.absolutePath,
+                    title = f.nameWithoutExtension,
+                    artist = "Archivo local",
+                    album = dir.name,
+                    durationMs = 0L
+                )
+            }
+        }
+        return found
+    }
+
+    private inner class OfflineQueuePlayer : SimpleBasePlayer(mainLooper) {
+        private val queue: MutableList<LocalQueueTrack> = scanAppLocalAudioTracks()
+        private val favorites = mutableSetOf<String>()
         private var currentIndex = 0
         private var playing = false
+        private var activeTrackPath: String? = null
         private var positionMs = 0L
         private var shuffleEnabled = false
         private var repeatModeState = Player.REPEAT_MODE_OFF
@@ -101,9 +125,38 @@ class KoralMediaService : MediaSessionService() {
             refreshCustomNotificationButtons()
         }
 
+        fun playFile(filePath: String) {
+            val f = java.io.File(filePath)
+            if (!f.isFile) return
+            val existingIdx = queue.indexOfFirst { it.path == f.absolutePath }
+            currentIndex = if (existingIdx >= 0) {
+                existingIdx
+            } else {
+                queue.add(
+                    LocalQueueTrack(
+                        id = f.absolutePath,
+                        path = f.absolutePath,
+                        title = f.nameWithoutExtension,
+                        artist = "Archivo local",
+                        album = f.parentFile?.name ?: "",
+                        durationMs = 0L
+                    )
+                )
+                queue.lastIndex
+            }
+            positionMs = 0L
+            playing = NativeBridge.nativePlayFile(f.absolutePath)
+            activeTrackPath = if (playing) f.absolutePath else null
+            invalidateState()
+            refreshCustomNotificationButtons()
+            syncWidgetState()
+        }
+
         fun seekRelative(deltaMs: Long) {
             val track = queue.getOrNull(currentIndex) ?: return
-            positionMs = (positionMs + deltaMs).coerceIn(0L, track.durationMs)
+            val maxDur = if (track.durationMs > 0L) track.durationMs else Long.MAX_VALUE
+            positionMs = (positionMs + deltaMs).coerceIn(0L, maxDur)
+            NativeBridge.nativeSeekFrame((positionMs * 48L).coerceAtLeast(0L))
             invalidateState()
         }
 
@@ -150,7 +203,19 @@ class KoralMediaService : MediaSessionService() {
         }
 
         override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
-            playing = playWhenReady
+            val track = queue.getOrNull(currentIndex)
+            if (playWhenReady && track != null) {
+                if (activeTrackPath == track.path) {
+                    NativeBridge.nativeResumePlayback()
+                    playing = true
+                } else {
+                    playing = NativeBridge.nativePlayFile(track.path)
+                    activeTrackPath = if (playing) track.path else null
+                }
+            } else {
+                NativeBridge.nativePausePlayback()
+                playing = false
+            }
             invalidateState()
             syncWidgetState()
             return Futures.immediateVoidFuture()
@@ -191,28 +256,30 @@ class KoralMediaService : MediaSessionService() {
         }
 
         fun toggleFromIntent() {
-            playing = !playing
-            invalidateState()
-            syncWidgetState()
+            handleSetPlayWhenReady(!playing)
         }
 
         fun skipNextFromIntent() {
+            if (queue.isEmpty()) return
             currentIndex = if (shuffleEnabled && queue.size > 1) {
                 (currentIndex + 2) % queue.size
             } else {
                 (currentIndex + 1) % queue.size
             }
             positionMs = 0L
-            playing = true
+            playing = NativeBridge.nativePlayFile(queue[currentIndex].path)
+            activeTrackPath = if (playing) queue[currentIndex].path else null
             invalidateState()
             refreshCustomNotificationButtons()
             syncWidgetState()
         }
 
         fun skipPrevFromIntent() {
+            if (queue.isEmpty()) return
             currentIndex = (currentIndex - 1 + queue.size) % queue.size
             positionMs = 0L
-            playing = true
+            playing = NativeBridge.nativePlayFile(queue[currentIndex].path)
+            activeTrackPath = if (playing) queue[currentIndex].path else null
             invalidateState()
             refreshCustomNotificationButtons()
             syncWidgetState()
@@ -366,6 +433,7 @@ class KoralMediaService : MediaSessionService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_SERVICE_PLAY_FILE -> intent.getStringExtra(EXTRA_FILE_PATH)?.let { offlinePlayer.playFile(it) }
             ACTION_SERVICE_TOGGLE -> offlinePlayer.toggleFromIntent()
             ACTION_SERVICE_NEXT -> offlinePlayer.skipNextFromIntent()
             ACTION_SERVICE_PREV -> offlinePlayer.skipPrevFromIntent()
@@ -390,6 +458,7 @@ class KoralMediaService : MediaSessionService() {
             unregisterReceiver(becomingNoisyReceiver)
         } catch (_: IllegalArgumentException) {
         }
+        NativeBridge.nativeStopPlayback()
         mediaSession?.run {
             player.release()
             release()
@@ -421,6 +490,8 @@ class KoralMediaService : MediaSessionService() {
         const val KEY_SHOW_REPEAT = "show_repeat"
         const val KEY_SHOW_SEEK_10S = "show_seek_10s"
 
+        const val ACTION_SERVICE_PLAY_FILE = "com.koral.audioplayer.SERVICE_PLAY_FILE"
+        const val EXTRA_FILE_PATH = "com.koral.audioplayer.EXTRA_FILE_PATH"
         const val ACTION_SERVICE_TOGGLE = "com.koral.audioplayer.SERVICE_TOGGLE_PLAY"
         const val ACTION_SERVICE_NEXT = "com.koral.audioplayer.SERVICE_NEXT"
         const val ACTION_SERVICE_PREV = "com.koral.audioplayer.SERVICE_PREV"

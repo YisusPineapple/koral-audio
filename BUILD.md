@@ -51,3 +51,31 @@ gradle bundleRelease --no-daemon
 - `.github/workflows/ci-tests.yml`: compila y ejecuta las pruebas nativas con GCC/Clang (ASan+UBSan y perfil Penryn SSSE3).
 - `.github/workflows/build-linux.yml`: **4 objetivos en 3 arquitecturas** (`x86_64-generic`, `x86_64-penryn-legacy`, `aarch64-arm64`, `armv7l-armhf`), además de empaquetado Arch y validación de manifiesto Flatpak/AppStream (`koral-linux-manifest-check`).
 - `.github/workflows/build-android.yml`: compila APK universal, splits por ABI y `.aab`.
+
+## Compilación y prueba en MX-23.6 (Debian 12) · Pentium E5800 (Penryn)
+
+Para equipos x86_64 clásicos sin AVX/SSE4 (como Pentium E5800, GeForce GT 610, PipeWire 1.0 y DAC USB):
+
+```bash
+# Compilación segura Penryn (SSE2/SSSE3 en todos los objetivos, incluido third_party/)
+cmake -S . -B build-penryn -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DKORAL_ARCH_PENRYN_SAFE=ON -DKORAL_LOW_SPEC_BUILD=ON
+cmake --build build-penryn -j2
+ctest --test-dir build-penryn --output-on-failure
+
+# Listar salidas (p. ej. Intel ICH7 HDA, NVIDIA HDMI, Generalplus USB Audio / PipeWire)
+./build-penryn/koral_linux --list-devices
+
+# Comprobar decodificación sin hardware y reproducir eligiendo dispositivo
+./build-penryn/koral_linux --decode-check /ruta/pista.flac
+./build-penryn/koral_linux --low-spec --software-render --viewport 1280x1024 \
+  --play /ruta/pista.flac --device 0
+```
+
+Para habilitar soporte opcional de `.opus` vía `libopusfile` del sistema:
+
+```bash
+sudo apt install libopusfile-dev pkg-config
+cmake -S . -B build-penryn -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DKORAL_ARCH_PENRYN_SAFE=ON -DKORAL_LOW_SPEC_BUILD=ON -DKORAL_ENABLE_OPUS=ON
+```

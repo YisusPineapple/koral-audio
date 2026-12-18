@@ -7,6 +7,10 @@
 #define STB_VORBIS_HEADER_ONLY
 #include "stb_vorbis.c"
 
+#ifdef KORAL_HAS_OPUSFILE
+#include <opusfile.h>
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -233,12 +237,73 @@ private:
   DecoderInfo info_;
 };
 
+
+#ifdef KORAL_HAS_OPUSFILE
+class OpusfileDecoder final : public AudioDecoder {
+public:
+  ~OpusfileDecoder() override {
+    if (opus_) {
+      op_free(opus_);
+      opus_ = nullptr;
+    }
+  }
+
+  bool open(const std::string &path, std::string &err) {
+    int op_err = 0;
+    opus_ = op_open_file(path.c_str(), &op_err);
+    if (!opus_) {
+      err = "opusfile failed to open file (err=" + std::to_string(op_err) + "): " + path;
+      return false;
+    }
+    const int ch = op_channel_count(opus_, -1);
+    if (ch <= 0 || ch > 8) {
+      op_free(opus_);
+      opus_ = nullptr;
+      err = "Opus has unsupported channel count: " + path;
+      return false;
+    }
+    info_.sample_rate = 48000;
+    info_.channels = static_cast<uint8_t>(ch);
+    const ogg_int64_t total = op_pcm_total(opus_, -1);
+    info_.total_frames = (total > 0) ? static_cast<uint64_t>(total) : 0;
+    info_.codec_name = "Opus (libopusfile)";
+    return true;
+  }
+
+  bool is_open() const override { return opus_ != nullptr; }
+  const DecoderInfo &info() const override { return info_; }
+
+  size_t read_frames_f32(float *out_interleaved, size_t max_frames) override {
+    if (!opus_ || !out_interleaved || max_frames == 0 || info_.channels == 0) return 0;
+    const size_t max_floats = max_frames * static_cast<size_t>(info_.channels);
+    if (max_floats > static_cast<size_t>(std::numeric_limits<int>::max())) return 0;
+    const int got = op_read_float(opus_, out_interleaved, static_cast<int>(max_floats), nullptr);
+    return got > 0 ? static_cast<size_t>(got) : 0;
+  }
+
+  bool seek_frame(uint64_t frame_index) override {
+    if (!opus_) return false;
+    return op_pcm_seek(opus_, static_cast<ogg_int64_t>(frame_index)) == 0;
+  }
+
+private:
+  OggOpusFile *opus_ = nullptr;
+  DecoderInfo info_;
+};
+#endif
+
 } // namespace
 
 bool is_decoder_extension_supported(const std::string &ext) {
   const std::string le = lower_ext_from_string(ext);
-  return le == ".wav" || le == ".wave" || le == ".flac" ||
-         le == ".mp3" || le == ".ogg" || le == ".oga" || le == ".vorbis";
+  if (le == ".wav" || le == ".wave" || le == ".flac" ||
+      le == ".mp3" || le == ".ogg" || le == ".oga" || le == ".vorbis") {
+    return true;
+  }
+#ifdef KORAL_HAS_OPUSFILE
+  if (le == ".opus") return true;
+#endif
+  return false;
 }
 
 DecoderOpenResult open_audio_decoder(const std::string &path) {
@@ -253,8 +318,14 @@ DecoderOpenResult open_audio_decoder(const std::string &path) {
     return out;
   }
   if (ext == ".opus") {
-    out.error = "Opus decoding requires optional libopus (not linked in this build)";
+#ifdef KORAL_HAS_OPUSFILE
+    auto dec = std::make_unique<OpusfileDecoder>();
+    if (dec->open(path, out.error)) out.decoder = std::move(dec);
     return out;
+#else
+    out.error = "Opus decoding requires optional libopusfile (-DKORAL_ENABLE_OPUS=ON)";
+    return out;
+#endif
   }
   if (ext == ".wav" || ext == ".wave") {
     auto dec = std::make_unique<DrWavDecoder>();
