@@ -1211,6 +1211,54 @@ static void test_p1_5_max_state_lines_preserves_state_and_bak() {
   fs::remove_all(base_dir, ec);
 }
 
+static void test_p2_4_save_atomic_posix_fsync_and_cleanup() {
+  const fs::path base_dir = fs::temp_directory_path() / "koral_p2_4_test";
+  std::error_code ec;
+  fs::remove_all(base_dir, ec);
+  fs::create_directories(base_dir, ec);
+
+  const fs::path state_path = base_dir / "library.state";
+  const fs::path tmp_path = base_dir / "library.state.tmp";
+  const fs::path bak_path = base_dir / "library.state.bak";
+
+  koral::LibraryStore store;
+  koral::Track t;
+  t.path = "/music/fsync_test.flac";
+  t.filename = "fsync_test.flac";
+  t.extension = ".flac";
+  t.title = "Fsync Track";
+  const uint64_t id = store.add_track(t);
+  const bool lyr_ok = store.set_track_lyric_offset(id, -150);
+  CHECK(lyr_ok);
+
+  const bool s1 = store.save_atomic(state_path.string());
+  CHECK(s1);
+  CHECK(fs::exists(state_path, ec));
+  CHECK(!fs::exists(tmp_path, ec));
+
+  t.path = "/music/fsync_test_2.flac";
+  t.filename = "fsync_test_2.flac";
+  t.title = "Fsync Track 2";
+  store.add_track(t);
+  const bool s2 = store.save_atomic(state_path.string());
+  CHECK(s2);
+  CHECK(fs::exists(state_path, ec));
+  CHECK(fs::exists(bak_path, ec));
+  CHECK(!fs::exists(tmp_path, ec));
+
+  koral::LibraryStore reloaded;
+  const bool l_ok = reloaded.load_atomic(state_path.string());
+  CHECK(l_ok);
+  CHECK(reloaded.tracks().size() == 2);
+  CHECK(reloaded.find_track(id) != nullptr && reloaded.find_track(id)->lyric_offset_ms == -150);
+
+  const fs::path bad_target = base_dir / "missing_subdir" / "library.state";
+  const bool bad_save = store.save_atomic(bad_target.string());
+  CHECK(!bad_save);
+
+  fs::remove_all(base_dir, ec);
+}
+
 int main() {
   test_phazor_eq_and_headroom();
   test_bs2b_and_replaygain_and_bitperfect();
@@ -1235,7 +1283,8 @@ int main() {
   test_p1_3_single_id_generator_and_cue_scan_dedup();
   test_p1_4_50k_tracks_linear_load_and_lookup();
   test_p1_5_max_state_lines_preserves_state_and_bak();
-  std::cout << "ALL 23 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+  test_p2_4_save_atomic_posix_fsync_and_cleanup();
+  std::cout << "ALL 24 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
   return 0;
 }
 
