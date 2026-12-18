@@ -117,15 +117,8 @@ class MainActivity : ComponentActivity() {
     private fun requestOnlyEssentialPermissions() {
         val needed = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                needed += Manifest.permission.READ_MEDIA_AUDIO
-            }
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 needed += Manifest.permission.POST_NOTIFICATIONS
-            }
-        } else {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-                needed += Manifest.permission.READ_EXTERNAL_STORAGE
             }
         }
         if (needed.isNotEmpty()) {
