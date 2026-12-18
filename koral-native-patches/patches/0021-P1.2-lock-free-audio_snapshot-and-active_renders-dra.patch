@@ -1,0 +1,115 @@
+From f7ecae421cf3ebd2380740c8c1880ed78e781268 Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 19:46:09 +0000
+Subject: [PATCH 21/30] P1.2: lock-free audio_snapshot and active_renders drain
+ in nativeRenderAudio
+
+---
+ android/jni/koral_jni.cpp  | 39 +++++++++++++++++++++++++++++++++-----
+ docs/CORRECTIONS_STATUS.md |  1 +
+ 2 files changed, 35 insertions(+), 5 deletions(-)
+
+diff --git a/android/jni/koral_jni.cpp b/android/jni/koral_jni.cpp
+index 15d7adb..6b4f47c 100644
+--- a/android/jni/koral_jni.cpp
++++ b/android/jni/koral_jni.cpp
+@@ -11,7 +11,9 @@
+ 
+ #include <jni.h>
+ #include <memory>
++#include <atomic>
+ #include <mutex>
++#include <thread>
+ #include <sstream>
+ #include <string>
+ #include <vector>
+@@ -22,6 +24,8 @@ struct AndroidRuntime {
+   AndroidRuntime() : playlist_mgr(&store) {}
+   std::mutex mu;
+   phazor_ctx_t *audio = nullptr;
++  std::atomic<phazor_ctx_t *> audio_snapshot{nullptr};
++  std::atomic<uint32_t> active_renders{0};
+   koral::LibraryStore store;
+   koral::PlaylistCueManager playlist_mgr;
+   koral::QueueController queue;
+@@ -50,7 +54,12 @@ Java_com_koral_audioplayer_NativeBridge_nativeInitWithProfile(
+   env->ReleaseStringUTFChars(stateDir, c_dir);
+ 
+   if (rt.audio) {
++    rt.audio_snapshot.store(nullptr, std::memory_order_seq_cst);
++    while (rt.active_renders.load(std::memory_order_seq_cst) != 0) {
++      std::this_thread::yield();
++    }
+     phazor_destroy(rt.audio);
++    rt.audio = nullptr;
+   }
+   uint32_t safe_sr = (sampleRate >= 8000 && sampleRate <= 384000) ? static_cast<uint32_t>(sampleRate) : 48000;
+   phazor_perf_mode_t mode = (lowSpec == JNI_TRUE) ? PHAZOR_PERF_LOW_SPEC : PHAZOR_PERF_BALANCED;
+@@ -59,6 +68,7 @@ Java_com_koral_audioplayer_NativeBridge_nativeInitWithProfile(
+       2,
+       PHAZOR_BACKEND_OBOE,
+       mode);
++  rt.audio_snapshot.store(rt.audio, std::memory_order_release);
+   rt.store.load_atomic(rt.state_path);
+   return rt.audio != nullptr ? JNI_TRUE : JNI_FALSE;
+ }
+@@ -76,6 +86,10 @@ Java_com_koral_audioplayer_NativeBridge_nativeShutdown(JNIEnv *, jobject) {
+     rt.store.save_atomic(rt.state_path);
+   }
+   if (rt.audio) {
++    rt.audio_snapshot.store(nullptr, std::memory_order_seq_cst);
++    while (rt.active_renders.load(std::memory_order_seq_cst) != 0) {
++      std::this_thread::yield();
++    }
+     phazor_destroy(rt.audio);
+     rt.audio = nullptr;
+   }
+@@ -193,16 +207,31 @@ Java_com_koral_audioplayer_NativeBridge_nativeSetBs2bPreset(JNIEnv *, jobject, j
+ 
+ JNIEXPORT jint JNICALL
+ Java_com_koral_audioplayer_NativeBridge_nativeRenderAudio(JNIEnv *env, jobject, jfloatArray outBuffer, jint frameCount) {
++  if (!outBuffer || frameCount <= 0 || frameCount > 65536) return 0;
+   auto &rt = runtime();
+-  std::lock_guard<std::mutex> lock(rt.mu);
+-  if (!rt.audio || !outBuffer || frameCount <= 0 || frameCount > 65536) return 0;
++
++  /* Lock-free snapshot + active-render refcount prevents holding rt.mu on the audio callback.
++   * Control setters (EQ/BS2B) remain externally synchronized pending double-buffered DSP snapshots. */
++  rt.active_renders.fetch_add(1, std::memory_order_seq_cst);
++  phazor_ctx_t *ctx = rt.audio_snapshot.load(std::memory_order_seq_cst);
++  if (!ctx) {
++    rt.active_renders.fetch_sub(1, std::memory_order_release);
++    return 0;
++  }
+ 
+   jsize arrLen = env->GetArrayLength(outBuffer);
+-  if (arrLen < frameCount * 2) return 0;
++  if (arrLen < frameCount * 2) {
++    rt.active_renders.fetch_sub(1, std::memory_order_release);
++    return 0;
++  }
+   jfloat *elems = env->GetFloatArrayElements(outBuffer, nullptr);
+-  if (!elems) return 0;
+-  size_t rendered = phazor_render_frames(rt.audio, elems, static_cast<size_t>(frameCount));
++  if (!elems) {
++    rt.active_renders.fetch_sub(1, std::memory_order_release);
++    return 0;
++  }
++  size_t rendered = phazor_render_frames(ctx, elems, static_cast<size_t>(frameCount));
+   env->ReleaseFloatArrayElements(outBuffer, elems, 0);
++  rt.active_renders.fetch_sub(1, std::memory_order_release);
+   return static_cast<jint>(rendered);
+ }
+ 
+diff --git a/docs/CORRECTIONS_STATUS.md b/docs/CORRECTIONS_STATUS.md
+index e1ee327..04b93fa 100644
+--- a/docs/CORRECTIONS_STATUS.md
++++ b/docs/CORRECTIONS_STATUS.md
+@@ -32,3 +32,4 @@ Base: commit 0e2575b (Koral Audio v1.0). Rama base: correcciones/baseline-nativo
+ - [x] P5.4 (correcciones/fase-2): retiradas dependencias solo-web en `THIRD_PARTY_NOTICES.md`.
+ - [x] P5.5 (correcciones/fase-2): añadida sección `Correcciones` en `CHANGELOG.md` sin reescribir historial.
+ - [x] P1.1 (correcciones/fase-3): anillo SPSC C11 atómico en `engine_c/src/phazor_engine.c` (`read_pos`, `write_pos`, `eos` con `acquire`/`release`, sin `count` compartido, `slot_count = capacity_frames + 1`), `ctx->state` y `ctx->frames_rendered` atómicos, guardia `PHAZOR_STATE_STOPPED` en `phazor_reconfigure_buffers` y modelo de hilos documentado en `engine_c/include/phazor_ng.h`. Verificado con ThreadSanitizer (0 carreras, 8 080 128 frames empujados / 7 984 128 renderizados en 2 s), ASan+UBSan y 25 suites en Release/Debug.
++- [x] P1.2 (correcciones/fase-3): `nativeRenderAudio` en `android/jni/koral_jni.cpp` sin `std::lock_guard<std::mutex>` usando `audio_snapshot` atómico + contador `active_renders` para drenar antes de `phazor_destroy` (compilación Android/NDK/JNI no verificable en este entorno).
+-- 
+2.34.1
+

@@ -1,0 +1,245 @@
+From 8850cf6af1bf5f7461da07eb899f61d8168dff34 Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 19:28:06 +0000
+Subject: [PATCH 04/30] P1.4: O(1) id_to_index_ lookup and remove_track index
+ maintenance
+
+---
+ core_cpp/include/koral/library_store.hpp |  4 ++
+ core_cpp/src/library_store.cpp           | 55 ++++++++++++++++----
+ tests/test_suite.cpp                     | 64 +++++++++++++++++++++++-
+ 3 files changed, 112 insertions(+), 11 deletions(-)
+
+diff --git a/core_cpp/include/koral/library_store.hpp b/core_cpp/include/koral/library_store.hpp
+index d033035..46878e6 100644
+--- a/core_cpp/include/koral/library_store.hpp
++++ b/core_cpp/include/koral/library_store.hpp
+@@ -37,6 +37,7 @@ public:
+   bool contains_track_identity(const Track &track) const;
+ 
+   uint64_t add_track(Track track);
++  bool remove_track(uint64_t id);
+   size_t scan_directory(const std::string &dir_path, PlaylistCueManager *pl_mgr = nullptr);
+   Track *find_track(uint64_t id);
+   const Track *find_track(uint64_t id) const;
+@@ -72,10 +73,13 @@ public:
+   bool load_atomic(const std::string &state_file_path);
+ 
+ private:
++  void rebuild_indexes();
++
+   uint64_t next_track_id_ = 1;
+   uint64_t next_playlist_id_ = 1;
+   std::vector<Track> tracks_;
+   std::vector<Playlist> playlists_;
++  std::unordered_map<uint64_t, size_t> id_to_index_;
+   std::unordered_map<std::string, uint64_t> identity_to_id_;
+ };
+ 
+diff --git a/core_cpp/src/library_store.cpp b/core_cpp/src/library_store.cpp
+index 1c39468..9081dbb 100644
+--- a/core_cpp/src/library_store.cpp
++++ b/core_cpp/src/library_store.cpp
+@@ -21,8 +21,22 @@ static std::string norm_key(std::string s) {
+   return s;
+ }
+ 
++void LibraryStore::rebuild_indexes() {
++  id_to_index_.clear();
++  id_to_index_.reserve(tracks_.size());
++  identity_to_id_.clear();
++  identity_to_id_.reserve(tracks_.size());
++  for (size_t i = 0; i < tracks_.size(); ++i) {
++    id_to_index_[tracks_[i].id] = i;
++    std::string key = track_identity_key(tracks_[i]);
++    if (!key.empty()) {
++      identity_to_id_.emplace(std::move(key), tracks_[i].id);
++    }
++  }
++}
++
+ uint64_t LibraryStore::allocate_track_id() {
+-  while (find_track(next_track_id_) != nullptr) {
++  while (id_to_index_.find(next_track_id_) != id_to_index_.end()) {
+     ++next_track_id_;
+   }
+   return next_track_id_++;
+@@ -66,14 +80,32 @@ uint64_t LibraryStore::add_track(Track track) {
+   if (track.codec == AudioCodecFamily::Unknown && !track.extension.empty()) {
+     track.codec = detect_codec_from_extension(track.extension);
+   }
++  const size_t new_index = tracks_.size();
+   tracks_.push_back(std::move(track));
+   const uint64_t assigned_id = tracks_.back().id;
++  id_to_index_[assigned_id] = new_index;
+   if (!key.empty()) {
+     identity_to_id_.emplace(std::move(key), assigned_id);
+   }
+   return assigned_id;
+ }
+ 
++bool LibraryStore::remove_track(uint64_t id) {
++  auto it = id_to_index_.find(id);
++  if (it == id_to_index_.end() || it->second >= tracks_.size()) return false;
++  const size_t idx = it->second;
++  const std::string key = track_identity_key(tracks_[idx]);
++  if (!key.empty()) {
++    identity_to_id_.erase(key);
++  }
++  id_to_index_.erase(it);
++  tracks_.erase(tracks_.begin() + static_cast<std::ptrdiff_t>(idx));
++  for (size_t i = idx; i < tracks_.size(); ++i) {
++    id_to_index_[tracks_[i].id] = i;
++  }
++  return true;
++}
++
+ size_t LibraryStore::scan_directory(const std::string &dir_path, PlaylistCueManager *pl_mgr) {
+   fs::path dir(dir_path);
+   std::error_code ec;
+@@ -174,17 +206,15 @@ size_t LibraryStore::scan_directory(const std::string &dir_path, PlaylistCueMana
+ }
+ 
+ Track *LibraryStore::find_track(uint64_t id) {
+-  for (auto &t : tracks_) {
+-    if (t.id == id) return &t;
+-  }
+-  return nullptr;
++  auto it = id_to_index_.find(id);
++  if (it == id_to_index_.end() || it->second >= tracks_.size()) return nullptr;
++  return &tracks_[it->second];
+ }
+ 
+ const Track *LibraryStore::find_track(uint64_t id) const {
+-  for (const auto &t : tracks_) {
+-    if (t.id == id) return &t;
+-  }
+-  return nullptr;
++  auto it = id_to_index_.find(id);
++  if (it == id_to_index_.end() || it->second >= tracks_.size()) return nullptr;
++  return &tracks_[it->second];
+ }
+ 
+ uint64_t LibraryStore::create_playlist(std::string name) {
+@@ -430,6 +460,7 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
+ 
+   tracks_.clear();
+   playlists_.clear();
++  id_to_index_.clear();
+   identity_to_id_.clear();
+   std::string line;
+   constexpr size_t kMaxStateLines = 500000;
+@@ -479,9 +510,12 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
+         t.cue_sheet_path = unescape_field(cols[25]);
+       }
+       if (t.id >= next_track_id_) next_track_id_ = t.id + 1;
++      const size_t new_index = tracks_.size();
++      const uint64_t tid = t.id;
+       std::string key = track_identity_key(t);
+-      if (!key.empty()) identity_to_id_.emplace(std::move(key), t.id);
+       tracks_.push_back(std::move(t));
++      id_to_index_[tid] = new_index;
++      if (!key.empty()) identity_to_id_.emplace(std::move(key), tid);
+     } else if (cols[0] == "SIL" && cols.size() >= 9) {
+       apply_silence_scan(
+           safe_u64(cols[1], 0),
+@@ -519,6 +553,7 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
+       playlists_.push_back(std::move(p));
+     }
+   }
++  rebuild_indexes();
+   return true;
+ }
+ 
+diff --git a/tests/test_suite.cpp b/tests/test_suite.cpp
+index cd2e2a1..dec6263 100644
+--- a/tests/test_suite.cpp
++++ b/tests/test_suite.cpp
+@@ -33,6 +33,7 @@
+       std::abort();                                                            \
+     }                                                                          \
+   } while (false)
++#include <chrono>
+ #include <cmath>
+ #include <cstdio>
+ #include <filesystem>
+@@ -1098,6 +1099,66 @@ static void test_p1_3_single_id_generator_and_cue_scan_dedup() {
+   fs::remove_all(scan_dir, ec);
+ }
+ 
++static void test_p1_4_50k_tracks_linear_load_and_lookup() {
++  koral::LibraryStore store;
++  constexpr size_t kNumTracks = 50000;
++  for (size_t i = 0; i < kNumTracks; ++i) {
++    koral::Track t;
++    t.path = "/music/bulk/track_" + std::to_string(i) + ".flac";
++    t.filename = "track_" + std::to_string(i) + ".flac";
++    t.extension = ".flac";
++    t.title = "Track " + std::to_string(i);
++    t.duration_ms = 180000;
++    const uint64_t tid = store.add_track(std::move(t));
++    const bool sil_ok = store.apply_silence_scan(tid, 120, 240, 400, false, true, false, -14.0f);
++    CHECK(sil_ok);
++    const bool rg_ok = store.apply_replaygain(tid, -3.5f, 0.92f, -3.2f, 0.95f);
++    CHECK(rg_ok);
++    const bool lyr_ok = store.set_track_lyric_offset(tid, static_cast<int64_t>(i % 500) - 250);
++    CHECK(lyr_ok);
++  }
++  CHECK(store.tracks().size() == kNumTracks);
++
++  koral::LibraryStore mut_store;
++  koral::Track a, b, c;
++  a.path = "/m/a.flac"; b.path = "/m/b.flac"; c.path = "/m/c.flac";
++  const uint64_t ida = mut_store.add_track(a);
++  const uint64_t idb = mut_store.add_track(b);
++  const uint64_t idc = mut_store.add_track(c);
++  const bool removed_b = mut_store.remove_track(idb);
++  CHECK(removed_b);
++  CHECK(mut_store.find_track(idb) == nullptr);
++  CHECK(mut_store.find_track(ida) != nullptr && mut_store.find_track(idc) != nullptr);
++  const bool lyr_idc_ok = mut_store.set_track_lyric_offset(idc, 125);
++  CHECK(lyr_idc_ok);
++  CHECK(mut_store.find_track(idc)->lyric_offset_ms == 125);
++
++  const fs::path state_path = fs::temp_directory_path() / "koral_p1_4_50k.dat";
++  const bool saved = store.save_atomic(state_path.string());
++  CHECK(saved);
++
++  koral::LibraryStore reloaded;
++  const auto t0 = std::chrono::steady_clock::now();
++  const bool loaded = reloaded.load_atomic(state_path.string());
++  const auto t1 = std::chrono::steady_clock::now();
++  CHECK(loaded);
++  CHECK(reloaded.tracks().size() == kNumTracks);
++
++  const auto elapsed_ms =
++      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
++  std::cout << "[P1.4] Loaded 50,000 tracks (with SIL+RG+LYR) in " << elapsed_ms << " ms\n";
++  CHECK(elapsed_ms < 5000);
++
++  const koral::Track *first = reloaded.find_track(1);
++  const koral::Track *last = reloaded.find_track(kNumTracks);
++  CHECK(first != nullptr && first->silence_scanned && first->rg_analyzed && first->lyric_offset_ms == -250);
++  CHECK(last != nullptr && last->silence_scanned && last->rg_analyzed);
++
++  std::error_code ec;
++  fs::remove(state_path, ec);
++  fs::remove(state_path.string() + ".bak", ec);
++}
++
+ int main() {
+   test_phazor_eq_and_headroom();
+   test_bs2b_and_replaygain_and_bitperfect();
+@@ -1120,7 +1181,8 @@ int main() {
+   test_runtime_buffer_reconfiguration();
+   test_posix_rt_and_android_oboe_calibration();
+   test_p1_3_single_id_generator_and_cue_scan_dedup();
+-  std::cout << "ALL 21 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
++  test_p1_4_50k_tracks_linear_load_and_lookup();
++  std::cout << "ALL 22 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+   return 0;
+ }
+ 
+-- 
+2.34.1
+

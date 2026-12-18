@@ -1,0 +1,50 @@
+From fcae4a72013b60dec227fdf35e4eaebc9bb585f1 Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 19:31:19 +0000
+Subject: [PATCH 15/30] P5.5: add Correcciones section to CHANGELOG.md without
+ rewriting history
+
+---
+ CHANGELOG.md | 26 ++++++++++++++++++++++++++
+ 1 file changed, 26 insertions(+)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index f639dda..e0a8089 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,32 @@
+ 
+ Todos los cambios relevantes del proyecto se documentan en este archivo siguiendo [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
+ 
++## [Sin publicar] — Correcciones
++
++### Documentación y honestidad técnica
++- Se aclara que este repositorio nativo es actualmente una **biblioteca de audio y motor DSP** (sin decodificación ni salida real a dispositivo todavía; decisión §8.4).
++- Se retiran cifras no reproducibles (`302 KB`, `173,68×`; decisión §8.5) y referencias a dependencias web inexistentes en el repositorio nativo.
++- Se corrige la descripción de objetivos Linux a **4 objetivos de compilación en 3 arquitecturas**.
++- Se mueve `core_cpp/schema.sql` a `docs/future/schema.sql` (decisión §8.3: sin SQLite por ahora).
++
++### Persistencia, integridad y pruebas (Fase 1)
++- **P3.5**: `#undef NDEBUG`, macro `CHECK(expr)` y extracción de llamadas con efectos secundarios en `tests/test_suite.cpp` para que las pruebas fallen realmente en Release.
++- **P1.3**: generador único de IDs en `LibraryStore`, deduplicación por ruta/identidad y escaneo consciente de hojas `.cue`.
++- **P1.4**: índice `id_to_index_` O(1) y `remove_track` en `LibraryStore`, verificado con 50 000 pistas sintéticas (`SIL`/`RG`/`LYR`).
++- **P1.5**: `load_atomic` falla con error explícito al alcanzar `kMaxStateLines` sin sobrescribir el estado en memoria ni `.bak`.
++- **P2.4**: `save_atomic` ejecuta `::fsync` sobre el archivo temporal antes de `rename` y sobre el directorio padre después en sistemas POSIX (Linux y Android).
++
++### Build, CI y empaquetado (Fase 2)
++- **P4.5**: validación de manifiesto Flatpak (`koral-linux-manifest-check`) y `appstreamcli validate` sin `|| true`.
++- **P4.6**: eliminada descarga continua sin versión fija/SHA-256 de `appimagetool`.
++- **P4.7**: `PKGBUILD` con URL real y sin dependencias sin uso (`pipewire`, `sdl3`, `ffmpeg`).
++- **P4.8**: añadido `permissions: contents: read` en los tres workflows.
++- **P4.9**: `CPACK_PACKAGE_CONTACT` actualizado con contacto real.
++- **P4.10**: eliminadas opciones/macros sin uso en CMake (`KORAL_ENABLE_FFMPEG`, `KORAL_ENABLE_PIPEWIRE`, `KORAL_ENABLE_SDL3`), manteniendo las banderas Penryn (`-march=core2 -mssse3 -mtune=generic`).
++- **P4.11**: eliminados `READ_MEDIA_AUDIO` y `READ_EXTERNAL_STORAGE` sin uso en Android (cero permiso `INTERNET`).
++
++---
++
+ ## [1.0.0] - 2026-12-14
+ 
+ ### Lanzamiento Oficial v1.0.0
+-- 
+2.34.1
+

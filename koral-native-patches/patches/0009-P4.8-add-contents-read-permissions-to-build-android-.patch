@@ -1,0 +1,26 @@
+From d1d49eb967f81303302675ce4293a9171baa7c80 Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 19:31:04 +0000
+Subject: [PATCH 09/30] P4.8: add contents: read permissions to build-android
+ workflow
+
+---
+ .github/workflows/build-android.yml | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/.github/workflows/build-android.yml b/.github/workflows/build-android.yml
+index 4e5540f..ee12c7c 100644
+--- a/.github/workflows/build-android.yml
++++ b/.github/workflows/build-android.yml
+@@ -1,5 +1,8 @@
+ name: Build Koral Audio Android (All ABIs, Split APKs, Universal APK & AAB)
+ 
++permissions:
++  contents: read
++
+ on:
+   push:
+     tags: [ "v*" ]
+-- 
+2.34.1
+

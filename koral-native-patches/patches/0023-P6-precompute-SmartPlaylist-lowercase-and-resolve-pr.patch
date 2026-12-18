@@ -1,0 +1,141 @@
+From 45d1977a03c992d2048c1cc17b47d4b543d0a6c2 Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 19:48:48 +0000
+Subject: [PATCH 23/30] P6: precompute SmartPlaylist lowercase and resolve
+ /proc/self/exe
+
+---
+ core_cpp/src/smart_playlist.cpp | 69 +++++++++++++++++++++++----------
+ linux/src/main_linux.cpp        | 13 ++++++-
+ 2 files changed, 60 insertions(+), 22 deletions(-)
+
+diff --git a/core_cpp/src/smart_playlist.cpp b/core_cpp/src/smart_playlist.cpp
+index 2fb4db9..50b8659 100644
+--- a/core_cpp/src/smart_playlist.cpp
++++ b/core_cpp/src/smart_playlist.cpp
+@@ -12,21 +12,38 @@ static std::string to_lower(std::string s) {
+   return s;
+ }
+ 
+-static bool ci_contains(const std::string &haystack, const std::string &needle) {
+-  if (needle.empty()) return true;
+-  return to_lower(haystack).find(to_lower(needle)) != std::string::npos;
+-}
++enum class SmartFieldId { Unknown, Artist, Album, Title, Genre, Date, Folder, Ext };
+ 
+-static std::string field_value(const Track &t, const std::string &f) {
++static SmartFieldId parse_field_id(const std::string &f) {
+   std::string lf = to_lower(f);
+-  if (lf == "artist") return t.artist;
+-  if (lf == "album") return t.album;
+-  if (lf == "title") return t.title;
+-  if (lf == "genre") return t.genre;
+-  if (lf == "date" || lf == "year") return t.date;
+-  if (lf == "folder") return t.folder;
+-  if (lf == "ext" || lf == "extension") return t.extension;
+-  return "";
++  if (lf == "artist") return SmartFieldId::Artist;
++  if (lf == "album") return SmartFieldId::Album;
++  if (lf == "title") return SmartFieldId::Title;
++  if (lf == "genre") return SmartFieldId::Genre;
++  if (lf == "date" || lf == "year") return SmartFieldId::Date;
++  if (lf == "folder") return SmartFieldId::Folder;
++  if (lf == "ext" || lf == "extension") return SmartFieldId::Ext;
++  return SmartFieldId::Unknown;
++}
++
++static const std::string &field_value(const Track &t, SmartFieldId fid) {
++  static const std::string kEmpty;
++  switch (fid) {
++    case SmartFieldId::Artist: return t.artist;
++    case SmartFieldId::Album: return t.album;
++    case SmartFieldId::Title: return t.title;
++    case SmartFieldId::Genre: return t.genre;
++    case SmartFieldId::Date: return t.date;
++    case SmartFieldId::Folder: return t.folder;
++    case SmartFieldId::Ext: return t.extension;
++    case SmartFieldId::Unknown: return kEmpty;
++  }
++  return kEmpty;
++}
++
++static bool ci_contains_lower(const std::string &haystack, const std::string &lower_needle) {
++  if (lower_needle.empty()) return true;
++  return to_lower(haystack).find(lower_needle) != std::string::npos;
+ }
+ 
+ std::vector<const Track *> SmartPlaylistEngine::evaluate(const SmartPlaylistSpec &spec,
+@@ -56,28 +73,38 @@ std::vector<const Track *> SmartPlaylistEngine::evaluate(const SmartPlaylistSpec
+           if (t.loved && !t.missing) add_unique(t);
+         }
+         break;
+-      case SmartOp::SourceArtist:
++      case SmartOp::SourceArtist: {
++        const std::string lower_val = to_lower(rule.value);
+         pool.clear();
+         seen.clear();
+         for (const auto &t : library) {
+-          if (ci_contains(t.artist, rule.value) && !t.missing) add_unique(t);
++          if (ci_contains_lower(t.artist, lower_val) && !t.missing) add_unique(t);
+         }
+         break;
+-      case SmartOp::AddGenre:
++      }
++      case SmartOp::AddGenre: {
++        const std::string lower_val = to_lower(rule.value);
+         for (const auto &t : library) {
+-          if (ci_contains(t.genre, rule.value) && !t.missing) add_unique(t);
++          if (ci_contains_lower(t.genre, lower_val) && !t.missing) add_unique(t);
+         }
+         break;
+-      case SmartOp::FilterEquals:
++      }
++      case SmartOp::FilterEquals: {
++        const SmartFieldId fid = parse_field_id(rule.field);
++        const std::string lower_val = to_lower(rule.value);
+         pool.erase(std::remove_if(pool.begin(), pool.end(), [&](const Track *t) {
+-          return to_lower(field_value(*t, rule.field)) != to_lower(rule.value);
++          return to_lower(field_value(*t, fid)) != lower_val;
+         }), pool.end());
+         break;
+-      case SmartOp::FilterContains:
++      }
++      case SmartOp::FilterContains: {
++        const SmartFieldId fid = parse_field_id(rule.field);
++        const std::string lower_val = to_lower(rule.value);
+         pool.erase(std::remove_if(pool.begin(), pool.end(), [&](const Track *t) {
+-          return !ci_contains(field_value(*t, rule.field), rule.value);
++          return !ci_contains_lower(field_value(*t, fid), lower_val);
+         }), pool.end());
+         break;
++      }
+       case SmartOp::FilterMinRating:
+         pool.erase(std::remove_if(pool.begin(), pool.end(), [&](const Track *t) {
+           return static_cast<int64_t>(t->rating) < rule.num_value;
+diff --git a/linux/src/main_linux.cpp b/linux/src/main_linux.cpp
+index 83f6052..f6bef3f 100644
+--- a/linux/src/main_linux.cpp
++++ b/linux/src/main_linux.cpp
+@@ -98,7 +98,18 @@ DesktopEnvironmentInfo detect_linux_desktop_env() {
+ LinuxPaths resolve_xdg_paths(const char *argv0, bool force_portable) {
+   LinuxPaths p;
+   if (force_portable) {
+-    fs::path exe_dir = fs::weakly_canonical(argv0).parent_path();
++    std::error_code exe_ec;
++    fs::path exe_path;
++#ifdef __linux__
++    exe_path = fs::read_symlink("/proc/self/exe", exe_ec);
++    if (exe_ec || exe_path.empty()) {
++      exe_ec.clear();
++      exe_path = fs::weakly_canonical(argv0, exe_ec);
++    }
++#else
++    exe_path = fs::weakly_canonical(argv0, exe_ec);
++#endif
++    fs::path exe_dir = exe_path.empty() ? fs::current_path(exe_ec) : exe_path.parent_path();
+     p.config_dir = exe_dir / "portable_data" / "config";
+     p.data_dir = exe_dir / "portable_data" / "data";
+     p.cache_dir = exe_dir / "portable_data" / "cache";
+-- 
+2.34.1
+

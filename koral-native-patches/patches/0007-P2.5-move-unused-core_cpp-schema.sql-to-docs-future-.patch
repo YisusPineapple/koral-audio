@@ -1,0 +1,35 @@
+From 5f47ea59f848266d820ff7a4f09baa070a8516ad Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 19:31:04 +0000
+Subject: [PATCH 07/30] P2.5: move unused core_cpp/schema.sql to docs/future/
+ with notice
+
+---
+ docs/future/README.md                | 9 +++++++++
+ {core_cpp => docs/future}/schema.sql | 0
+ 2 files changed, 9 insertions(+)
+ create mode 100644 docs/future/README.md
+ rename {core_cpp => docs/future}/schema.sql (100%)
+
+diff --git a/docs/future/README.md b/docs/future/README.md
+new file mode 100644
+index 0000000..052572d
+--- /dev/null
++++ b/docs/future/README.md
+@@ -0,0 +1,9 @@
++# Esquemas y propuestas futuras
++
++## `schema.sql` (SQLite — NO implementado)
++
++Por decisión del propietario (§8.3), **SQLite no se adopta en esta fase**.
++Ningún código fuente en C/C++ ni script de CMake carga ni enlaza `schema.sql` ni `sqlite3`.
++La persistencia actual sigue siendo el archivo de estado plano `library.state` gestionado por `LibraryStore` (`core_cpp/src/library_store.cpp`).
++
++Si en el futuro se decide adoptar SQLite, deberá medirse el impacto en tamaño de binario y evitar prometer complejidad O(1) para índices B-tree (son O(log N)).
+diff --git a/core_cpp/schema.sql b/docs/future/schema.sql
+similarity index 100%
+rename from core_cpp/schema.sql
+rename to docs/future/schema.sql
+-- 
+2.34.1
+

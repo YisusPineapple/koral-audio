@@ -1,0 +1,45 @@
+From 4f68447aee5b07a6b732bb281bb9c113ae15ab8d Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 19:31:04 +0000
+Subject: [PATCH 11/30] P4.7: fix PKGBUILD url and remove unused
+ pipewire/sdl3/ffmpeg depends
+
+---
+ linux/packaging/PKGBUILD | 11 +++++------
+ 1 file changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/linux/packaging/PKGBUILD b/linux/packaging/PKGBUILD
+index 8a3cb3c..b875f97 100644
+--- a/linux/packaging/PKGBUILD
++++ b/linux/packaging/PKGBUILD
+@@ -1,12 +1,13 @@
+ pkgname=koral-audio
+ pkgver=1.0.0
+ pkgrel=1
+-pkgdesc="100% Offline C++20/C17 Music Player with Adaptive Transitions & Custom UI Skins"
++pkgdesc="100% Offline C++20/C17 Audio Library and DSP Engine"
+ arch=('x86_64' 'aarch64')
+-url="https://github.com/koral-audio/koral"
++url="https://github.com/YisusPineapple/koral-audio"
+ license=('GPL-3.0-or-later')
+-depends=('glibc' 'gcc-libs' 'pipewire' 'sdl3' 'ffmpeg')
++depends=('glibc' 'gcc-libs')
+ makedepends=('cmake' 'pkgconf')
++# Local packaging build from this repository tree (no remote tarball published yet)
+ source=()
+ 
+ build() {
+@@ -14,9 +15,7 @@ build() {
+     -DCMAKE_BUILD_TYPE=Release \
+     -DCMAKE_INSTALL_PREFIX=/usr \
+     -DKORAL_BUILD_LINUX=ON \
+-    -DKORAL_BUILD_TESTS=ON \
+-    -DKORAL_ENABLE_FFMPEG=ON \
+-    -DKORAL_ENABLE_PIPEWIRE=ON
++    -DKORAL_BUILD_TESTS=ON
+   cmake --build "${srcdir}/build" -j"$(nproc)"
+ }
+ 
+-- 
+2.34.1
+

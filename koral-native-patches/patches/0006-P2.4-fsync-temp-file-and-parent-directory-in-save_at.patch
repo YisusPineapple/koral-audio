@@ -1,0 +1,268 @@
+From e259f7988514f4abfe5bcc99ee728c0bb0da1f46 Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 19:28:06 +0000
+Subject: [PATCH 06/30] P2.4: fsync temp file and parent directory in
+ save_atomic
+
+---
+ core_cpp/src/library_store.cpp | 155 +++++++++++++++++++++++++--------
+ tests/test_suite.cpp           |  51 ++++++++++-
+ 2 files changed, 167 insertions(+), 39 deletions(-)
+
+diff --git a/core_cpp/src/library_store.cpp b/core_cpp/src/library_store.cpp
+index 4483cb7..4b81f99 100644
+--- a/core_cpp/src/library_store.cpp
++++ b/core_cpp/src/library_store.cpp
+@@ -11,6 +11,12 @@
+ #include <sstream>
+ #include <unordered_set>
+ 
++#if !defined(_WIN32)
++#include <cerrno>
++#include <fcntl.h>
++#include <unistd.h>
++#endif
++
+ namespace fs = std::filesystem;
+ 
+ namespace koral {
+@@ -357,56 +363,129 @@ static std::string unescape_field(const std::string &in) {
+   return out;
+ }
+ 
++#if !defined(_WIN32)
++static bool write_and_fsync_file(const std::string &path, const std::string &data) {
++  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
++  if (fd < 0) return false;
++
++  size_t offset = 0;
++  while (offset < data.size()) {
++    ssize_t written = ::write(fd, data.data() + offset, data.size() - offset);
++    if (written < 0) {
++      if (errno == EINTR) continue;
++      ::close(fd);
++      return false;
++    }
++    offset += static_cast<size_t>(written);
++  }
++
++  while (::fsync(fd) != 0) {
++    if (errno == EINTR) continue;
++    ::close(fd);
++    return false;
++  }
++  return ::close(fd) == 0;
++}
++
++static bool fsync_parent_directory(const std::string &file_path) {
++  fs::path parent = fs::path(file_path).parent_path();
++  if (parent.empty()) parent = ".";
++  int dir_fd = ::open(parent.c_str(), O_RDONLY | O_DIRECTORY);
++  if (dir_fd < 0) return false;
++
++  int rc = 0;
++  int saved_errno = 0;
++  do {
++    rc = ::fsync(dir_fd);
++    saved_errno = errno;
++  } while (rc != 0 && saved_errno == EINTR);
++  ::close(dir_fd);
++
++  if (rc != 0 && saved_errno != EINVAL && saved_errno != EROFS && saved_errno != EBADF) {
++    return false;
++  }
++  return true;
++}
++#endif
++
+ bool LibraryStore::save_atomic(const std::string &state_file_path) const {
+   std::string tmp_path = state_file_path + ".tmp";
+   std::string bak_path = state_file_path + ".bak";
+-  {
+-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+-    if (!ofs.is_open()) return false;
+-
+-    ofs << "KORAL_NATIVE_STATE\t1\t" << next_track_id_ << "\t" << next_playlist_id_ << "\n";
+-    for (const auto &t : tracks_) {
+-      ofs << "TRK\t" << t.id << "\t" << escape_field(t.path) << "\t" << escape_field(t.filename) << "\t"
+-          << escape_field(t.extension) << "\t" << escape_field(t.title) << "\t" << escape_field(t.artist) << "\t"
+-          << escape_field(t.album) << "\t" << escape_field(t.genre) << "\t" << escape_field(t.date) << "\t"
+-          << t.track_number << "\t" << t.duration_ms << "\t" << t.sample_rate << "\t" << t.bit_depth << "\t"
+-          << static_cast<int>(t.channels) << "\t" << t.play_count << "\t" << t.skip_count << "\t"
+-          << static_cast<int>(t.rating) << "\t" << (t.loved ? 1 : 0) << "\t" << (t.blocked ? 1 : 0) << "\t"
+-          << (t.missing ? 1 : 0) << "\t" << escape_field(t.content_fingerprint) << "\t"
+-          << static_cast<int>(t.source) << "\t" << t.start_ms << "\t" << t.end_ms << "\t"
+-          << escape_field(t.cue_sheet_path) << "\n";
+-      if (t.silence_scanned) {
+-        ofs << "SIL\t" << t.id << "\t" << t.leading_silence_ms << "\t" << t.trailing_silence_ms << "\t"
+-            << t.low_energy_tail_ms << "\t" << (t.abrupt_ending ? 1 : 0) << "\t"
+-            << (t.progressive_intro ? 1 : 0) << "\t" << (t.has_reverb_tail ? 1 : 0) << "\t"
+-            << t.integrated_lufs << "\n";
+-      }
+-      if (t.rg_analyzed) {
+-        ofs << "RG\t" << t.id << "\t" << t.rg_track_gain << "\t" << t.rg_track_peak << "\t"
+-            << t.rg_album_gain << "\t" << t.rg_album_peak << "\n";
+-      }
+-      if (t.lyric_offset_ms != 0) {
+-        ofs << "LYR\t" << t.id << "\t" << t.lyric_offset_ms << "\n";
+-      }
++
++  std::ostringstream ofs;
++  ofs << "KORAL_NATIVE_STATE\t1\t" << next_track_id_ << "\t" << next_playlist_id_ << "\n";
++  for (const auto &t : tracks_) {
++    ofs << "TRK\t" << t.id << "\t" << escape_field(t.path) << "\t" << escape_field(t.filename) << "\t"
++        << escape_field(t.extension) << "\t" << escape_field(t.title) << "\t" << escape_field(t.artist) << "\t"
++        << escape_field(t.album) << "\t" << escape_field(t.genre) << "\t" << escape_field(t.date) << "\t"
++        << t.track_number << "\t" << t.duration_ms << "\t" << t.sample_rate << "\t" << t.bit_depth << "\t"
++        << static_cast<int>(t.channels) << "\t" << t.play_count << "\t" << t.skip_count << "\t"
++        << static_cast<int>(t.rating) << "\t" << (t.loved ? 1 : 0) << "\t" << (t.blocked ? 1 : 0) << "\t"
++        << (t.missing ? 1 : 0) << "\t" << escape_field(t.content_fingerprint) << "\t"
++        << static_cast<int>(t.source) << "\t" << t.start_ms << "\t" << t.end_ms << "\t"
++        << escape_field(t.cue_sheet_path) << "\n";
++    if (t.silence_scanned) {
++      ofs << "SIL\t" << t.id << "\t" << t.leading_silence_ms << "\t" << t.trailing_silence_ms << "\t"
++          << t.low_energy_tail_ms << "\t" << (t.abrupt_ending ? 1 : 0) << "\t"
++          << (t.progressive_intro ? 1 : 0) << "\t" << (t.has_reverb_tail ? 1 : 0) << "\t"
++          << t.integrated_lufs << "\n";
+     }
+-    for (const auto &p : playlists_) {
+-      ofs << "PLS\t" << p.id << "\t" << escape_field(p.name) << "\t" << (p.is_smart ? 1 : 0) << "\t"
+-          << escape_field(p.smart_dsl);
+-      for (uint64_t tid : p.track_ids) {
+-        ofs << "\t" << tid;
+-      }
+-      ofs << "\n";
++    if (t.rg_analyzed) {
++      ofs << "RG\t" << t.id << "\t" << t.rg_track_gain << "\t" << t.rg_track_peak << "\t"
++          << t.rg_album_gain << "\t" << t.rg_album_peak << "\n";
++    }
++    if (t.lyric_offset_ms != 0) {
++      ofs << "LYR\t" << t.id << "\t" << t.lyric_offset_ms << "\n";
++    }
++  }
++  for (const auto &p : playlists_) {
++    ofs << "PLS\t" << p.id << "\t" << escape_field(p.name) << "\t" << (p.is_smart ? 1 : 0) << "\t"
++        << escape_field(p.smart_dsl);
++    for (uint64_t tid : p.track_ids) {
++      ofs << "\t" << tid;
+     }
+-    ofs.flush();
+-    if (!ofs.good()) return false;
++    ofs << "\n";
+   }
+ 
++  const std::string payload = ofs.str();
+   std::error_code ec;
++#if !defined(_WIN32)
++  if (!write_and_fsync_file(tmp_path, payload)) {
++    fs::remove(tmp_path, ec);
++    return false;
++  }
++#else
++  {
++    std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
++    if (!out.is_open()) return false;
++    out.write(payload.data(), static_cast<std::streamsize>(payload.size()));
++    out.flush();
++    if (!out.good()) {
++      out.close();
++      fs::remove(tmp_path, ec);
++      return false;
++    }
++  }
++#endif
++
+   if (fs::exists(state_file_path, ec)) {
+     fs::copy_file(state_file_path, bak_path, fs::copy_options::overwrite_existing, ec);
++    if (ec) {
++      fs::remove(tmp_path, ec);
++      return false;
++    }
+   }
+   fs::rename(tmp_path, state_file_path, ec);
+-  return !ec;
++  if (ec) {
++    fs::remove(tmp_path, ec);
++    return false;
++  }
++#if !defined(_WIN32)
++  if (!fsync_parent_directory(state_file_path)) {
++    return false;
++  }
++#endif
++  return true;
+ }
+ 
+ static std::vector<std::string> split_tabs(const std::string &line) {
+diff --git a/tests/test_suite.cpp b/tests/test_suite.cpp
+index 471debf..fc23a4b 100644
+--- a/tests/test_suite.cpp
++++ b/tests/test_suite.cpp
+@@ -1211,6 +1211,54 @@ static void test_p1_5_max_state_lines_preserves_state_and_bak() {
+   fs::remove_all(base_dir, ec);
+ }
+ 
++static void test_p2_4_save_atomic_posix_fsync_and_cleanup() {
++  const fs::path base_dir = fs::temp_directory_path() / "koral_p2_4_test";
++  std::error_code ec;
++  fs::remove_all(base_dir, ec);
++  fs::create_directories(base_dir, ec);
++
++  const fs::path state_path = base_dir / "library.state";
++  const fs::path tmp_path = base_dir / "library.state.tmp";
++  const fs::path bak_path = base_dir / "library.state.bak";
++
++  koral::LibraryStore store;
++  koral::Track t;
++  t.path = "/music/fsync_test.flac";
++  t.filename = "fsync_test.flac";
++  t.extension = ".flac";
++  t.title = "Fsync Track";
++  const uint64_t id = store.add_track(t);
++  const bool lyr_ok = store.set_track_lyric_offset(id, -150);
++  CHECK(lyr_ok);
++
++  const bool s1 = store.save_atomic(state_path.string());
++  CHECK(s1);
++  CHECK(fs::exists(state_path, ec));
++  CHECK(!fs::exists(tmp_path, ec));
++
++  t.path = "/music/fsync_test_2.flac";
++  t.filename = "fsync_test_2.flac";
++  t.title = "Fsync Track 2";
++  store.add_track(t);
++  const bool s2 = store.save_atomic(state_path.string());
++  CHECK(s2);
++  CHECK(fs::exists(state_path, ec));
++  CHECK(fs::exists(bak_path, ec));
++  CHECK(!fs::exists(tmp_path, ec));
++
++  koral::LibraryStore reloaded;
++  const bool l_ok = reloaded.load_atomic(state_path.string());
++  CHECK(l_ok);
++  CHECK(reloaded.tracks().size() == 2);
++  CHECK(reloaded.find_track(id) != nullptr && reloaded.find_track(id)->lyric_offset_ms == -150);
++
++  const fs::path bad_target = base_dir / "missing_subdir" / "library.state";
++  const bool bad_save = store.save_atomic(bad_target.string());
++  CHECK(!bad_save);
++
++  fs::remove_all(base_dir, ec);
++}
++
+ int main() {
+   test_phazor_eq_and_headroom();
+   test_bs2b_and_replaygain_and_bitperfect();
+@@ -1235,7 +1283,8 @@ int main() {
+   test_p1_3_single_id_generator_and_cue_scan_dedup();
+   test_p1_4_50k_tracks_linear_load_and_lookup();
+   test_p1_5_max_state_lines_preserves_state_and_bak();
+-  std::cout << "ALL 23 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
++  test_p2_4_save_atomic_posix_fsync_and_cleanup();
++  std::cout << "ALL 24 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+   return 0;
+ }
+ 
+-- 
+2.34.1
+
