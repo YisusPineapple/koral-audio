@@ -1,0 +1,646 @@
+From ba27236a0192dab1f8ed359f23ff6054173a6bb8 Mon Sep 17 00:00:00 2001
+From: Koral Corrections Agent <koral-agent@local>
+Date: Fri, 18 Dec 2026 20:38:12 +0000
+Subject: [PATCH 2/2] feat(penryn,android,opus): full Penryn flags,
+ --list-devices/--device, optional opusfile and real MediaService queue
+
+---
+ BUILD.md                                      | 28 ++++++
+ CMakeLists.txt                                | 20 ++++
+ .../koral/audioplayer/KoralMediaService.kt    | 99 ++++++++++++++++---
+ .../com/koral/audioplayer/MainActivity.kt     |  2 +-
+ core_cpp/include/koral/audio_output.hpp       | 12 ++-
+ core_cpp/src/audio_decoder.cpp                | 77 ++++++++++++++-
+ core_cpp/src/audio_output.cpp                 | 65 +++++++++++-
+ docs/CORRECTIONS_STATUS.md                    |  3 +
+ linux/src/main_linux.cpp                      | 23 ++++-
+ 9 files changed, 307 insertions(+), 22 deletions(-)
+
+diff --git a/BUILD.md b/BUILD.md
+index a2bbed4..fc0a557 100644
+--- a/BUILD.md
++++ b/BUILD.md
+@@ -51,3 +51,31 @@ gradle bundleRelease --no-daemon
+ - `.github/workflows/ci-tests.yml`: compila y ejecuta las pruebas nativas con GCC/Clang (ASan+UBSan y perfil Penryn SSSE3).
+ - `.github/workflows/build-linux.yml`: **4 objetivos en 3 arquitecturas** (`x86_64-generic`, `x86_64-penryn-legacy`, `aarch64-arm64`, `armv7l-armhf`), además de empaquetado Arch y validación de manifiesto Flatpak/AppStream (`koral-linux-manifest-check`).
+ - `.github/workflows/build-android.yml`: compila APK universal, splits por ABI y `.aab`.
++
++## Compilación y prueba en MX-23.6 (Debian 12) · Pentium E5800 (Penryn)
++
++Para equipos x86_64 clásicos sin AVX/SSE4 (como Pentium E5800, GeForce GT 610, PipeWire 1.0 y DAC USB):
++
++```bash
++# Compilación segura Penryn (SSE2/SSSE3 en todos los objetivos, incluido third_party/)
++cmake -S . -B build-penryn -G Ninja -DCMAKE_BUILD_TYPE=Release \
++  -DKORAL_ARCH_PENRYN_SAFE=ON -DKORAL_LOW_SPEC_BUILD=ON
++cmake --build build-penryn -j2
++ctest --test-dir build-penryn --output-on-failure
++
++# Listar salidas (p. ej. Intel ICH7 HDA, NVIDIA HDMI, Generalplus USB Audio / PipeWire)
++./build-penryn/koral_linux --list-devices
++
++# Comprobar decodificación sin hardware y reproducir eligiendo dispositivo
++./build-penryn/koral_linux --decode-check /ruta/pista.flac
++./build-penryn/koral_linux --low-spec --software-render --viewport 1280x1024 \
++  --play /ruta/pista.flac --device 0
++```
++
++Para habilitar soporte opcional de `.opus` vía `libopusfile` del sistema:
++
++```bash
++sudo apt install libopusfile-dev pkg-config
++cmake -S . -B build-penryn -G Ninja -DCMAKE_BUILD_TYPE=Release \
++  -DKORAL_ARCH_PENRYN_SAFE=ON -DKORAL_LOW_SPEC_BUILD=ON -DKORAL_ENABLE_OPUS=ON
++```
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 93bec5c..bda2965 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -11,6 +11,7 @@ option(KORAL_BUILD_TESTS "Build native unit tests" ON)
+ option(KORAL_BUILD_BENCH "Build low-spec performance benchmark" ON)
+ option(KORAL_LOW_SPEC_BUILD "Optimize binary size and RAM for legacy/weak devices" OFF)
+ option(KORAL_ARCH_PENRYN_SAFE "Target Penryn/Core2 x86_64 (SSE2/SSSE3, no AVX) e.g. Pentium E5800" OFF)
++option(KORAL_ENABLE_OPUS "Enable optional Opus decoding via system libopusfile" OFF)
+ 
+ # 1. C17 Audio & DSP Engine (phazor_ng)
+ add_library(phazor_ng STATIC
+@@ -68,6 +69,9 @@ if(UNIX AND NOT APPLE)
+ endif()
+ if(NOT MSVC)
+   target_compile_options(koral_third_party PRIVATE -w)
++  if(KORAL_ARCH_PENRYN_SAFE AND NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
++    target_compile_options(koral_third_party PRIVATE -march=core2 -mssse3 -mtune=generic)
++  endif()
+ endif()
+ set_target_properties(koral_third_party PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ 
+@@ -78,6 +82,13 @@ target_include_directories(koral_core SYSTEM PRIVATE
+   ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+ )
+ target_link_libraries(koral_core PUBLIC phazor_ng PRIVATE koral_third_party)
++if(KORAL_ENABLE_OPUS AND NOT ANDROID)
++  find_package(PkgConfig REQUIRED)
++  pkg_check_modules(OPUSFILE REQUIRED opusfile)
++  target_compile_definitions(koral_core PRIVATE KORAL_HAS_OPUSFILE=1)
++  target_include_directories(koral_core SYSTEM PRIVATE ${OPUSFILE_INCLUDE_DIRS})
++  target_link_libraries(koral_core PRIVATE ${OPUSFILE_LIBRARIES})
++endif()
+ if(NOT ANDROID)
+   find_package(Threads REQUIRED)
+   target_link_libraries(koral_core PUBLIC Threads::Threads)
+@@ -123,6 +134,9 @@ if(KORAL_BUILD_LINUX AND NOT ANDROID)
+     linux/src/main_linux.cpp
+   )
+   target_link_libraries(koral_linux PRIVATE koral_core phazor_ng)
++  if(KORAL_ARCH_PENRYN_SAFE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
++    target_compile_options(koral_linux PRIVATE -march=core2 -mssse3 -mtune=generic)
++  endif()
+ endif()
+ 
+ # 5. Native Unit Test Suite
+@@ -132,6 +146,9 @@ if(KORAL_BUILD_TESTS AND NOT ANDROID)
+     tests/test_suite.cpp
+   )
+   target_link_libraries(koral_tests PRIVATE koral_core phazor_ng)
++  if(KORAL_ARCH_PENRYN_SAFE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
++    target_compile_options(koral_tests PRIVATE -march=core2 -mssse3 -mtune=generic)
++  endif()
+   add_test(NAME koral_native_tests COMMAND koral_tests)
+ endif()
+ 
+@@ -141,6 +158,9 @@ if(KORAL_BUILD_BENCH AND NOT ANDROID)
+     tests/bench_low_spec.cpp
+   )
+   target_link_libraries(koral_bench PRIVATE koral_core phazor_ng)
++  if(KORAL_ARCH_PENRYN_SAFE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
++    target_compile_options(koral_bench PRIVATE -march=core2 -mssse3 -mtune=generic)
++  endif()
+ endif()
+ 
+ # 7. Linux Install & CPack Packaging (DEB / RPM / TGZ / AppImage staging)
+diff --git a/android/app/src/main/java/com/koral/audioplayer/KoralMediaService.kt b/android/app/src/main/java/com/koral/audioplayer/KoralMediaService.kt
+index e752676..ba8991f 100644
+--- a/android/app/src/main/java/com/koral/audioplayer/KoralMediaService.kt
++++ b/android/app/src/main/java/com/koral/audioplayer/KoralMediaService.kt
+@@ -46,23 +46,47 @@ class KoralMediaService : MediaSessionService() {
+         }
+     }
+ 
+-    private data class DemoQueueTrack(
++    private data class LocalQueueTrack(
+         val id: String,
++        val path: String,
+         val title: String,
+         val artist: String,
+         val album: String,
+         val durationMs: Long
+     )
+ 
+-    private inner class OfflineQueuePlayer : SimpleBasePlayer(mainLooper) {
+-        private val queue = listOf(
+-            DemoQueueTrack("trk_1", "Fragments of Time (24-bit Master)", "Daft Punk · Todd Edwards", "Random Access Memories", 279_000L),
+-            DemoQueueTrack("trk_2", "Sub-Zero Resonance", "Autechre · Gescom", "Signal Architecture", 312_000L),
+-            DemoQueueTrack("trk_3", "Sakura Horizon", "Nujabes · Uyama Hiroto", "Spring Solitude", 238_000L)
++    private fun scanAppLocalAudioTracks(): MutableList<LocalQueueTrack> {
++        val supportedExts = setOf("wav", "wave", "flac", "mp3", "ogg", "oga")
++        val dirs = listOfNotNull(
++            java.io.File(filesDir, "music"),
++            getExternalFilesDir("music")
+         )
+-        private val favorites = mutableSetOf("trk_1")
++        val found = mutableListOf<LocalQueueTrack>()
++        for (dir in dirs) {
++            if (!dir.exists() || !dir.isDirectory) continue
++            val files = dir.listFiles()?.sortedBy { it.name.lowercase() } ?: continue
++            for (f in files) {
++                if (!f.isFile) continue
++                if (f.extension.lowercase() !in supportedExts) continue
++                found += LocalQueueTrack(
++                    id = f.absolutePath,
++                    path = f.absolutePath,
++                    title = f.nameWithoutExtension,
++                    artist = "Archivo local",
++                    album = dir.name,
++                    durationMs = 0L
++                )
++            }
++        }
++        return found
++    }
++
++    private inner class OfflineQueuePlayer : SimpleBasePlayer(mainLooper) {
++        private val queue: MutableList<LocalQueueTrack> = scanAppLocalAudioTracks()
++        private val favorites = mutableSetOf<String>()
+         private var currentIndex = 0
+         private var playing = false
++        private var activeTrackPath: String? = null
+         private var positionMs = 0L
+         private var shuffleEnabled = false
+         private var repeatModeState = Player.REPEAT_MODE_OFF
+@@ -101,9 +125,38 @@ class KoralMediaService : MediaSessionService() {
+             refreshCustomNotificationButtons()
+         }
+ 
++        fun playFile(filePath: String) {
++            val f = java.io.File(filePath)
++            if (!f.isFile) return
++            val existingIdx = queue.indexOfFirst { it.path == f.absolutePath }
++            currentIndex = if (existingIdx >= 0) {
++                existingIdx
++            } else {
++                queue.add(
++                    LocalQueueTrack(
++                        id = f.absolutePath,
++                        path = f.absolutePath,
++                        title = f.nameWithoutExtension,
++                        artist = "Archivo local",
++                        album = f.parentFile?.name ?: "",
++                        durationMs = 0L
++                    )
++                )
++                queue.lastIndex
++            }
++            positionMs = 0L
++            playing = NativeBridge.nativePlayFile(f.absolutePath)
++            activeTrackPath = if (playing) f.absolutePath else null
++            invalidateState()
++            refreshCustomNotificationButtons()
++            syncWidgetState()
++        }
++
+         fun seekRelative(deltaMs: Long) {
+             val track = queue.getOrNull(currentIndex) ?: return
+-            positionMs = (positionMs + deltaMs).coerceIn(0L, track.durationMs)
++            val maxDur = if (track.durationMs > 0L) track.durationMs else Long.MAX_VALUE
++            positionMs = (positionMs + deltaMs).coerceIn(0L, maxDur)
++            NativeBridge.nativeSeekFrame((positionMs * 48L).coerceAtLeast(0L))
+             invalidateState()
+         }
+ 
+@@ -150,7 +203,19 @@ class KoralMediaService : MediaSessionService() {
+         }
+ 
+         override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+-            playing = playWhenReady
++            val track = queue.getOrNull(currentIndex)
++            if (playWhenReady && track != null) {
++                if (activeTrackPath == track.path) {
++                    NativeBridge.nativeResumePlayback()
++                    playing = true
++                } else {
++                    playing = NativeBridge.nativePlayFile(track.path)
++                    activeTrackPath = if (playing) track.path else null
++                }
++            } else {
++                NativeBridge.nativePausePlayback()
++                playing = false
++            }
+             invalidateState()
+             syncWidgetState()
+             return Futures.immediateVoidFuture()
+@@ -191,28 +256,30 @@ class KoralMediaService : MediaSessionService() {
+         }
+ 
+         fun toggleFromIntent() {
+-            playing = !playing
+-            invalidateState()
+-            syncWidgetState()
++            handleSetPlayWhenReady(!playing)
+         }
+ 
+         fun skipNextFromIntent() {
++            if (queue.isEmpty()) return
+             currentIndex = if (shuffleEnabled && queue.size > 1) {
+                 (currentIndex + 2) % queue.size
+             } else {
+                 (currentIndex + 1) % queue.size
+             }
+             positionMs = 0L
+-            playing = true
++            playing = NativeBridge.nativePlayFile(queue[currentIndex].path)
++            activeTrackPath = if (playing) queue[currentIndex].path else null
+             invalidateState()
+             refreshCustomNotificationButtons()
+             syncWidgetState()
+         }
+ 
+         fun skipPrevFromIntent() {
++            if (queue.isEmpty()) return
+             currentIndex = (currentIndex - 1 + queue.size) % queue.size
+             positionMs = 0L
+-            playing = true
++            playing = NativeBridge.nativePlayFile(queue[currentIndex].path)
++            activeTrackPath = if (playing) queue[currentIndex].path else null
+             invalidateState()
+             refreshCustomNotificationButtons()
+             syncWidgetState()
+@@ -366,6 +433,7 @@ class KoralMediaService : MediaSessionService() {
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+         when (intent?.action) {
++            ACTION_SERVICE_PLAY_FILE -> intent.getStringExtra(EXTRA_FILE_PATH)?.let { offlinePlayer.playFile(it) }
+             ACTION_SERVICE_TOGGLE -> offlinePlayer.toggleFromIntent()
+             ACTION_SERVICE_NEXT -> offlinePlayer.skipNextFromIntent()
+             ACTION_SERVICE_PREV -> offlinePlayer.skipPrevFromIntent()
+@@ -390,6 +458,7 @@ class KoralMediaService : MediaSessionService() {
+             unregisterReceiver(becomingNoisyReceiver)
+         } catch (_: IllegalArgumentException) {
+         }
++        NativeBridge.nativeStopPlayback()
+         mediaSession?.run {
+             player.release()
+             release()
+@@ -421,6 +490,8 @@ class KoralMediaService : MediaSessionService() {
+         const val KEY_SHOW_REPEAT = "show_repeat"
+         const val KEY_SHOW_SEEK_10S = "show_seek_10s"
+ 
++        const val ACTION_SERVICE_PLAY_FILE = "com.koral.audioplayer.SERVICE_PLAY_FILE"
++        const val EXTRA_FILE_PATH = "com.koral.audioplayer.EXTRA_FILE_PATH"
+         const val ACTION_SERVICE_TOGGLE = "com.koral.audioplayer.SERVICE_TOGGLE_PLAY"
+         const val ACTION_SERVICE_NEXT = "com.koral.audioplayer.SERVICE_NEXT"
+         const val ACTION_SERVICE_PREV = "com.koral.audioplayer.SERVICE_PREV"
+diff --git a/android/app/src/main/java/com/koral/audioplayer/MainActivity.kt b/android/app/src/main/java/com/koral/audioplayer/MainActivity.kt
+index f93eda6..d6ad20b 100644
+--- a/android/app/src/main/java/com/koral/audioplayer/MainActivity.kt
++++ b/android/app/src/main/java/com/koral/audioplayer/MainActivity.kt
+@@ -38,7 +38,7 @@ class MainActivity : ComponentActivity() {
+ 
+     private val nativeLifecycleExecutor = Executors.newSingleThreadExecutor()
+     private var trackCount by mutableStateOf(0)
+-    private var nowPlayingTitle by mutableStateOf("Fragments of Time (24-bit Master)")
++    private var nowPlayingTitle by mutableStateOf("Sin pista cargada")
+     private var nowPlayingPlaying by mutableStateOf(false)
+ 
+     private val requestMinimalPermissions =
+diff --git a/core_cpp/include/koral/audio_output.hpp b/core_cpp/include/koral/audio_output.hpp
+index 1a7b85c..1f5a708 100644
+--- a/core_cpp/include/koral/audio_output.hpp
++++ b/core_cpp/include/koral/audio_output.hpp
+@@ -5,9 +5,16 @@
+ #include <cstdint>
+ #include <memory>
+ #include <string>
++#include <vector>
+ 
+ namespace koral {
+ 
++struct PlaybackDeviceInfo {
++  int index = -1;
++  std::string name;
++  bool is_default = false;
++};
++
+ /*
+  * Cross-platform audio output device backed by miniaudio (ma_device),
+  * supporting Linux (ALSA/PulseAudio/JACK via dlopen) and Android (AAudio/OpenSL ES).
+@@ -22,11 +29,14 @@ public:
+   AudioOutputDevice(const AudioOutputDevice &) = delete;
+   AudioOutputDevice &operator=(const AudioOutputDevice &) = delete;
+ 
++  static std::vector<PlaybackDeviceInfo> list_playback_devices(std::string *out_error = nullptr);
++
+   bool start(phazor_ctx_t *ctx,
+              uint32_t sample_rate,
+              uint8_t channels,
+              uint32_t period_frames = 512,
+-             std::string *out_error = nullptr);
++             std::string *out_error = nullptr,
++             int device_index = -1);
+   void stop();
+ 
+   bool is_running() const { return running_; }
+diff --git a/core_cpp/src/audio_decoder.cpp b/core_cpp/src/audio_decoder.cpp
+index 79e4a39..76e3a62 100644
+--- a/core_cpp/src/audio_decoder.cpp
++++ b/core_cpp/src/audio_decoder.cpp
+@@ -7,6 +7,10 @@
+ #define STB_VORBIS_HEADER_ONLY
+ #include "stb_vorbis.c"
+ 
++#ifdef KORAL_HAS_OPUSFILE
++#include <opusfile.h>
++#endif
++
+ #include <algorithm>
+ #include <cctype>
+ #include <filesystem>
+@@ -233,12 +237,73 @@ private:
+   DecoderInfo info_;
+ };
+ 
++
++#ifdef KORAL_HAS_OPUSFILE
++class OpusfileDecoder final : public AudioDecoder {
++public:
++  ~OpusfileDecoder() override {
++    if (opus_) {
++      op_free(opus_);
++      opus_ = nullptr;
++    }
++  }
++
++  bool open(const std::string &path, std::string &err) {
++    int op_err = 0;
++    opus_ = op_open_file(path.c_str(), &op_err);
++    if (!opus_) {
++      err = "opusfile failed to open file (err=" + std::to_string(op_err) + "): " + path;
++      return false;
++    }
++    const int ch = op_channel_count(opus_, -1);
++    if (ch <= 0 || ch > 8) {
++      op_free(opus_);
++      opus_ = nullptr;
++      err = "Opus has unsupported channel count: " + path;
++      return false;
++    }
++    info_.sample_rate = 48000;
++    info_.channels = static_cast<uint8_t>(ch);
++    const ogg_int64_t total = op_pcm_total(opus_, -1);
++    info_.total_frames = (total > 0) ? static_cast<uint64_t>(total) : 0;
++    info_.codec_name = "Opus (libopusfile)";
++    return true;
++  }
++
++  bool is_open() const override { return opus_ != nullptr; }
++  const DecoderInfo &info() const override { return info_; }
++
++  size_t read_frames_f32(float *out_interleaved, size_t max_frames) override {
++    if (!opus_ || !out_interleaved || max_frames == 0 || info_.channels == 0) return 0;
++    const size_t max_floats = max_frames * static_cast<size_t>(info_.channels);
++    if (max_floats > static_cast<size_t>(std::numeric_limits<int>::max())) return 0;
++    const int got = op_read_float(opus_, out_interleaved, static_cast<int>(max_floats), nullptr);
++    return got > 0 ? static_cast<size_t>(got) : 0;
++  }
++
++  bool seek_frame(uint64_t frame_index) override {
++    if (!opus_) return false;
++    return op_pcm_seek(opus_, static_cast<ogg_int64_t>(frame_index)) == 0;
++  }
++
++private:
++  OggOpusFile *opus_ = nullptr;
++  DecoderInfo info_;
++};
++#endif
++
+ } // namespace
+ 
+ bool is_decoder_extension_supported(const std::string &ext) {
+   const std::string le = lower_ext_from_string(ext);
+-  return le == ".wav" || le == ".wave" || le == ".flac" ||
+-         le == ".mp3" || le == ".ogg" || le == ".oga" || le == ".vorbis";
++  if (le == ".wav" || le == ".wave" || le == ".flac" ||
++      le == ".mp3" || le == ".ogg" || le == ".oga" || le == ".vorbis") {
++    return true;
++  }
++#ifdef KORAL_HAS_OPUSFILE
++  if (le == ".opus") return true;
++#endif
++  return false;
+ }
+ 
+ DecoderOpenResult open_audio_decoder(const std::string &path) {
+@@ -253,8 +318,14 @@ DecoderOpenResult open_audio_decoder(const std::string &path) {
+     return out;
+   }
+   if (ext == ".opus") {
+-    out.error = "Opus decoding requires optional libopus (not linked in this build)";
++#ifdef KORAL_HAS_OPUSFILE
++    auto dec = std::make_unique<OpusfileDecoder>();
++    if (dec->open(path, out.error)) out.decoder = std::move(dec);
++    return out;
++#else
++    out.error = "Opus decoding requires optional libopusfile (-DKORAL_ENABLE_OPUS=ON)";
+     return out;
++#endif
+   }
+   if (ext == ".wav" || ext == ".wave") {
+     auto dec = std::make_unique<DrWavDecoder>();
+diff --git a/core_cpp/src/audio_output.cpp b/core_cpp/src/audio_output.cpp
+index 5dca67a..720a168 100644
+--- a/core_cpp/src/audio_output.cpp
++++ b/core_cpp/src/audio_output.cpp
+@@ -12,6 +12,8 @@
+ namespace koral {
+ 
+ struct AudioOutputDevice::Impl {
++  ma_context context{};
++  bool context_ready = false;
+   ma_device device{};
+   phazor_ctx_t *ctx = nullptr;
+ };
+@@ -42,11 +44,36 @@ AudioOutputDevice::~AudioOutputDevice() {
+   stop();
+ }
+ 
++std::vector<PlaybackDeviceInfo> AudioOutputDevice::list_playback_devices(std::string *out_error) {
++  std::vector<PlaybackDeviceInfo> out;
++  ma_context ctx{};
++  if (ma_context_init(nullptr, 0, nullptr, &ctx) != MA_SUCCESS) {
++    if (out_error) *out_error = "miniaudio ma_context_init failed";
++    return out;
++  }
++  ma_device_info *pb_infos = nullptr;
++  ma_uint32 pb_count = 0;
++  if (ma_context_get_devices(&ctx, &pb_infos, &pb_count, nullptr, nullptr) == MA_SUCCESS) {
++    for (ma_uint32 i = 0; i < pb_count; ++i) {
++      PlaybackDeviceInfo info;
++      info.index = static_cast<int>(i);
++      info.name = pb_infos[i].name;
++      info.is_default = (pb_infos[i].isDefault == MA_TRUE);
++      out.push_back(std::move(info));
++    }
++  } else if (out_error) {
++    *out_error = "miniaudio ma_context_get_devices failed";
++  }
++  ma_context_uninit(&ctx);
++  return out;
++}
++
+ bool AudioOutputDevice::start(phazor_ctx_t *ctx,
+                               uint32_t sample_rate,
+                               uint8_t channels,
+                               uint32_t period_frames,
+-                              std::string *out_error) {
++                              std::string *out_error,
++                              int device_index) {
+   if (running_) stop();
+   if (!ctx || sample_rate == 0 || channels == 0 || channels > PHAZOR_MAX_CHANNELS) {
+     if (out_error) *out_error = "Invalid audio output parameters";
+@@ -63,11 +90,37 @@ bool AudioOutputDevice::start(phazor_ctx_t *ctx,
+   cfg.dataCallback = koral_ma_data_callback;
+   cfg.pUserData = ctx;
+ 
+-  ma_result init_res = ma_device_init(nullptr, &cfg, &impl_->device);
++  ma_context *ctx_ptr = nullptr;
++  if (device_index >= 0) {
++    if (ma_context_init(nullptr, 0, nullptr, &impl_->context) != MA_SUCCESS) {
++      if (out_error) *out_error = "miniaudio ma_context_init failed";
++      impl_->ctx = nullptr;
++      return false;
++    }
++    impl_->context_ready = true;
++    ma_device_info *pb_infos = nullptr;
++    ma_uint32 pb_count = 0;
++    if (ma_context_get_devices(&impl_->context, &pb_infos, &pb_count, nullptr, nullptr) != MA_SUCCESS ||
++        static_cast<ma_uint32>(device_index) >= pb_count) {
++      if (out_error) *out_error = "Invalid playback device index: " + std::to_string(device_index);
++      ma_context_uninit(&impl_->context);
++      impl_->context_ready = false;
++      impl_->ctx = nullptr;
++      return false;
++    }
++    cfg.playback.pDeviceID = &pb_infos[device_index].id;
++    ctx_ptr = &impl_->context;
++  }
++
++  ma_result init_res = ma_device_init(ctx_ptr, &cfg, &impl_->device);
+   if (init_res != MA_SUCCESS) {
+     if (out_error) {
+       *out_error = "miniaudio ma_device_init failed (code " + std::to_string(static_cast<int>(init_res)) + ")";
+     }
++    if (impl_->context_ready) {
++      ma_context_uninit(&impl_->context);
++      impl_->context_ready = false;
++    }
+     impl_->ctx = nullptr;
+     return false;
+   }
+@@ -75,6 +128,10 @@ bool AudioOutputDevice::start(phazor_ctx_t *ctx,
+   ma_result start_res = ma_device_start(&impl_->device);
+   if (start_res != MA_SUCCESS) {
+     ma_device_uninit(&impl_->device);
++    if (impl_->context_ready) {
++      ma_context_uninit(&impl_->context);
++      impl_->context_ready = false;
++    }
+     if (out_error) {
+       *out_error = "miniaudio ma_device_start failed (code " + std::to_string(static_cast<int>(start_res)) + ")";
+     }
+@@ -91,6 +148,10 @@ bool AudioOutputDevice::start(phazor_ctx_t *ctx,
+ void AudioOutputDevice::stop() {
+   if (!running_) return;
+   ma_device_uninit(&impl_->device);
++  if (impl_->context_ready) {
++    ma_context_uninit(&impl_->context);
++    impl_->context_ready = false;
++  }
+   impl_->ctx = nullptr;
+   running_ = false;
+   sample_rate_ = 0;
+diff --git a/docs/CORRECTIONS_STATUS.md b/docs/CORRECTIONS_STATUS.md
+index e6217fd..8f556c9 100644
+--- a/docs/CORRECTIONS_STATUS.md
++++ b/docs/CORRECTIONS_STATUS.md
+@@ -50,3 +50,6 @@ Base: commit 0e2575b (Koral Audio v1.0). Rama base: correcciones/baseline-nativo
+ - [x] P0.5 (correcciones/fase-6-audio): verificada decodificación real de WAV (`dr_wav`), FLAC (`dr_flac`), MP3 (`dr_mp3`) y OGG Vorbis (`stb_vorbis`) generados con `ffmpeg` mediante `koral_linux --decode-check` (24 000 frames exactos en los 4 formatos; `M4A/AAC` rechazado explícitamente).
+ - [x] P2.1 (correcciones/fase-6-audio): `NativeBridge.nativeInit` movido a `nativeLifecycleExecutor` en segundo plano en `MainActivity.kt`, actualizando `trackCount` por `runOnUiThread` y serializando `nativeShutdown` (compilación Kotlin/Gradle no verificable en este entorno).
+ - [x] CI hygiene (correcciones/fase-7-ci-cleanup): `third_party/` marcado como `SYSTEM` en `CMakeLists.txt` (evita falsos positivos `-Werror` en Clang/GCC), trigger `correcciones/**` y etiqueta `29` suites en `.github/workflows/ci-tests.yml`, y limpieza de pendientes duplicados en `docs/CORRECTIONS_STATUS.md`. Verificado `koral_bench` y las 29 suites bajo ASan+UBSan+LSan `-O2 -DNDEBUG -Wall -Wextra -Wpedantic -Werror`.
++- [x] Penryn + selección de dispositivo (correcciones/fase-8-penryn-opcionales): `-march=core2 -mssse3 -mtune=generic` extendido a `koral_third_party`, `koral_linux`, `koral_tests` y `koral_bench` bajo `KORAL_ARCH_PENRYN_SAFE`; añadidos `AudioOutputDevice::list_playback_devices()`, `device_index` opcional, `--list-devices` y `--device <idx>` en `koral_linux`, y guía MX-23.6/E5800 en `BUILD.md`.
++- [x] Opcional `libopusfile` (correcciones/fase-8-penryn-opcionales): `KORAL_ENABLE_OPUS` (`OFF` por defecto) y `OpusfileDecoder` en `audio_decoder.cpp` (no verificable en este entorno: `pkg-config`/`libopusfile-dev` ausentes).
++- [x] Opcional Android `KoralMediaService.kt` (correcciones/fase-8-penryn-opcionales): eliminado `DemoQueueTrack`, reemplazado por `LocalQueueTrack` desde `filesDir/music` / `getExternalFilesDir("music")` y cableado a `NativeBridge.nativePlayFile`/`nativePausePlayback`/`nativeResumePlayback`/`nativeStopPlayback`/`nativeSeekFrame` (compilación Kotlin/Gradle no verificable en este entorno).
+diff --git a/linux/src/main_linux.cpp b/linux/src/main_linux.cpp
+index 6c0041a..967de8f 100644
+--- a/linux/src/main_linux.cpp
++++ b/linux/src/main_linux.cpp
+@@ -153,6 +153,8 @@ int main(int argc, char **argv) {
+   bool software_render = false;
+   bool mpris2_status = false;
+   bool notify_test = false;
++  bool list_devices = false;
++  int device_index = -1;
+ #ifdef KORAL_LOW_SPEC_DEFAULT
+   bool low_spec = true;
+ #else
+@@ -184,6 +186,10 @@ int main(int argc, char **argv) {
+       probe_path = argv[++i];
+     } else if (arg == "--decode-check" && i + 1 < argc) {
+       decode_check_path = argv[++i];
++    } else if (arg == "--list-devices") {
++      list_devices = true;
++    } else if (arg == "--device" && i + 1 < argc) {
++      try { device_index = std::stoi(argv[++i]); } catch (...) { device_index = -1; }
+     } else if (arg == "--play" && i + 1 < argc) {
+       play_path = argv[++i];
+     } else if (arg == "--skin" && i + 1 < argc) {
+@@ -208,13 +214,28 @@ int main(int argc, char **argv) {
+                 << "  --scan <dir>        Scan a local music directory offline (including .cue)\n"
+                 << "  --probe <file>      Inspect codec, container, and decoder backend\n"
+                 << "  --decode-check <f>  Decode audio file through phazor_ng (headless)\n"
++                << "  --list-devices      List playback devices detected by miniaudio\n"
+                 << "  --play <file>       Play audio file via miniaudio + phazor_ng\n"
++                << "  --device <idx>      Select playback device index for --play\n"
+                 << "  --mpris2-status     Print MPRIS2 D-Bus & desktop notification capabilities\n"
+                 << "  --notify-test       Dispatch safe test desktop notification (if daemon present)\n";
+       return 0;
+     }
+   }
+ 
++  if (list_devices) {
++    std::string err;
++    auto devs = koral::AudioOutputDevice::list_playback_devices(&err);
++    if (devs.empty()) {
++      std::cout << "No playback devices available" << (err.empty() ? "" : (": " + err)) << "\n";
++      return err.empty() ? 0 : 1;
++    }
++    for (const auto &d : devs) {
++      std::cout << "[" << d.index << "] " << d.name << (d.is_default ? " (default)" : "") << "\n";
++    }
++    return 0;
++  }
++
+   if (!probe_path.empty()) {
+     std::ifstream ifs(probe_path, std::ios::binary);
+     if (!ifs) {
+@@ -308,7 +329,7 @@ int main(int argc, char **argv) {
+     koral::AudioOutputDevice dev;
+     std::string dev_err;
+     phazor_play(ctx);
+-    if (!dev.start(ctx, info.sample_rate, info.channels, low_spec ? 1024U : 512U, &dev_err)) {
++    if (!dev.start(ctx, info.sample_rate, info.channels, low_spec ? 1024U : 512U, &dev_err, device_index)) {
+       std::cerr << "Audio output error: " << dev_err << "\n";
+       phazor_destroy(ctx);
+       return 1;
+-- 
+2.34.1
+
