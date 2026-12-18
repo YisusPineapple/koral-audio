@@ -19,3 +19,15 @@ Base: commit 0e2575b (Koral Audio v1.0). Rama base: correcciones/baseline-nativo
 - [x] P1.4 (correcciones/fase-1): índice `id_to_index_` O(1) y `remove_track` en `LibraryStore`, test con 50 000 pistas.
 - [x] P1.5 (correcciones/fase-1): fallo explícito al alcanzar `kMaxStateLines` sin sobrescribir estado ni `.bak`.
 - [x] P2.4 (correcciones/fase-1): `::fsync` del archivo temporal y del directorio padre en `save_atomic` (POSIX/Android).
+- [x] P2.5 (correcciones/fase-2): `core_cpp/schema.sql` movido a `docs/future/schema.sql` con aviso en `docs/future/README.md` (decisión §8.3).
+- [x] P4.5 (correcciones/fase-2): `appstreamcli validate` sin `|| true` y artefacto renombrado a `koral-linux-manifest-check` en `.github/workflows/build-linux.yml` (YAML/CI no verificable en este entorno).
+- [x] P4.6 (correcciones/fase-2): descarga de `appimagetool` fijada y condicionada a `APPIMAGETOOL_URL` + `APPIMAGETOOL_SHA256` en `.github/workflows/build-linux.yml` (no verificable en este entorno).
+- [x] P4.7 (correcciones/fase-2): `url` real y eliminación de `pipewire`/`sdl3`/`ffmpeg` sin uso en `linux/packaging/PKGBUILD` (no verificable en este entorno).
+- [x] P4.8 (correcciones/fase-2): `permissions: contents: read` en `ci-tests.yml`, `build-android.yml` y `build-linux.yml` (no verificable en este entorno).
+- [x] P4.9 (correcciones/fase-2): `CPACK_PACKAGE_CONTACT` real en `CMakeLists.txt` (no verificable en este entorno).
+- [x] P4.10 (correcciones/fase-2): eliminadas opciones/flags `KORAL_ENABLE_*` / `KORAL_HAS_*` sin uso y dependencias apt/pacman sobrantes; banderas Penryn conservadas en `CMakeLists.txt` (no verificable en este entorno).
+- [x] P4.11 (correcciones/fase-2): eliminados permisos `READ_MEDIA_AUDIO` y `READ_EXTERNAL_STORAGE` sin uso en `AndroidManifest.xml` y `MainActivity.kt` (compilación Android/Gradle no verificable en este entorno).
+- [x] P5.1/P5.2 (correcciones/fase-2): sección honesta «Estado actual» y retirada de afirmaciones no respaldadas (`302 KB`, `173,68×`, etc.) en `README.md`.
+- [x] P5.3 (correcciones/fase-2): rutas reales y estado honesto en `BUILD.md` y `CONTRIBUTING.md`.
+- [x] P5.4 (correcciones/fase-2): retiradas dependencias solo-web en `THIRD_PARTY_NOTICES.md`.
+- [x] P5.5 (correcciones/fase-2): añadida sección `Correcciones` en `CHANGELOG.md` sin reescribir historial.
