@@ -1259,6 +1259,51 @@ static void test_p2_4_save_atomic_posix_fsync_and_cleanup() {
   fs::remove_all(base_dir, ec);
 }
 
+static void test_p1_1_reconfigure_guard_and_ring_capacity() {
+  phazor_ctx_t *ctx = phazor_create_with_profile(8000, 2, PHAZOR_BACKEND_NULL_TEST, PHAZOR_PERF_LOW_SPEC);
+  CHECK(ctx != nullptr);
+  const size_t cap = phazor_get_ring_capacity_frames(ctx);
+  CHECK(cap == 8000 * 2);
+
+  /* Fill exact usable capacity and verify extra frame is rejected */
+  std::vector<float> full(cap * 2, 0.25f);
+  std::vector<float> one(2, 0.5f);
+  const size_t pushed_full = phazor_push_primary_pcm(ctx, full.data(), cap);
+  CHECK(pushed_full == cap);
+  const size_t pushed_extra = phazor_push_primary_pcm(ctx, one.data(), 1);
+  CHECK(pushed_extra == 0);
+
+  /* Drain half and push half to verify sentinel-slot wraparound */
+  std::vector<float> half(cap, 0.0f);
+  phazor_play(ctx);
+  const size_t rendered_half = phazor_render_frames(ctx, half.data(), cap / 2);
+  CHECK(rendered_half == cap / 2);
+
+  /* Reconfiguration must be rejected while PLAYING */
+  phazor_runtime_buffer_params_t params{};
+  phazor_get_default_buffer_params(PHAZOR_PERF_BALANCED, &params);
+  params.ring_buffer_ms = 3000;
+  CHECK(!phazor_reconfigure_buffers(ctx, &params));
+
+  /* Reconfiguration must also be rejected while PAUSED */
+  phazor_pause(ctx, false);
+  CHECK(phazor_get_state(ctx) == PHAZOR_STATE_PAUSED);
+  CHECK(!phazor_reconfigure_buffers(ctx, &params));
+
+  /* Push across wraparound while paused, then verify stop allows reconfigure */
+  const size_t pushed_wrap = phazor_push_primary_pcm(ctx, full.data(), cap / 2);
+  CHECK(pushed_wrap == cap / 2);
+  const size_t pushed_wrap_extra = phazor_push_primary_pcm(ctx, one.data(), 1);
+  CHECK(pushed_wrap_extra == 0);
+
+  phazor_stop(ctx, false);
+  CHECK(phazor_get_state(ctx) == PHAZOR_STATE_STOPPED);
+  CHECK(phazor_reconfigure_buffers(ctx, &params));
+  CHECK(phazor_get_ring_capacity_frames(ctx) == 8000 * 3);
+
+  phazor_destroy(ctx);
+}
+
 int main() {
   test_phazor_eq_and_headroom();
   test_bs2b_and_replaygain_and_bitperfect();
@@ -1284,7 +1329,8 @@ int main() {
   test_p1_4_50k_tracks_linear_load_and_lookup();
   test_p1_5_max_state_lines_preserves_state_and_bak();
   test_p2_4_save_atomic_posix_fsync_and_cleanup();
-  std::cout << "ALL 24 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+  test_p1_1_reconfigure_guard_and_ring_capacity();
+  std::cout << "ALL 25 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
   return 0;
 }
 

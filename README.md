@@ -13,7 +13,7 @@
 ### Qué NO existe todavía (planificado / pendiente)
 - **Decodificación de archivos de audio**: planificada en Fase 1 con `dr_wav`, `dr_flac`, `dr_mp3`, `stb_vorbis` y `libopus` (decisión §8.1). `AAC/M4A`, `AC-4`, `DSD`, `TrueHD` y `Opus` multicanal quedan **sin soporte** en esta fase.
 - **Salida de audio a dispositivo**: planificada con `miniaudio` (`ma_device`) en Linux y Android (decisión §8.2). PipeWire, ALSA, Oboe y AAudio son valores de enumeración sin backend real implementado.
-- **Concurrencia del anillo SPSC (`phazor_ng`)**: en corrección en Fase 3 (**P1.1**).
+- **Concurrencia del anillo SPSC (`phazor_ng`)**: índices `read_pos`, `write_pos`, `eos`, `state` y `frames_rendered` atómicos C11 (`acquire`/`release`), sin `count` compartido ni `malloc`/mutex/I/O en push/render (**P1.1**, verificado con ThreadSanitizer). Los setters de DSP/config y `crossfade_into_next` siguen requiriendo sincronización externa.
 - **Reproducción real en Linux y Android**: pendiente (**P0.3** y **P0.4**). La app Android usa una cola de demostración (`DemoQueueTrack`).
 - **MPRIS2, SDL3, FFmpeg, SQLite y empaquetado `.kskin` ZIP**: no implementados. `core_cpp/schema.sql` se movió a `docs/future/schema.sql` (decisión §8.3). El formato `.kskin` actual es texto plano `clave=valor`.
 - **True Peak 4× y K-weighting EBU R128**: pendientes (**P3.1** y **P3.2**). Actualmente la interpolación lineal 4× coincide con el *sample peak*, y `LoudnessAnalyzer` aplica gating pero **no** K-weighting (LUFS no conformes).

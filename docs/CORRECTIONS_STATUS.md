@@ -31,3 +31,4 @@ Base: commit 0e2575b (Koral Audio v1.0). Rama base: correcciones/baseline-nativo
 - [x] P5.3 (correcciones/fase-2): rutas reales y estado honesto en `BUILD.md` y `CONTRIBUTING.md`.
 - [x] P5.4 (correcciones/fase-2): retiradas dependencias solo-web en `THIRD_PARTY_NOTICES.md`.
 - [x] P5.5 (correcciones/fase-2): añadida sección `Correcciones` en `CHANGELOG.md` sin reescribir historial.
+- [x] P1.1 (correcciones/fase-3): anillo SPSC C11 atómico en `engine_c/src/phazor_engine.c` (`read_pos`, `write_pos`, `eos` con `acquire`/`release`, sin `count` compartido, `slot_count = capacity_frames + 1`), `ctx->state` y `ctx->frames_rendered` atómicos, guardia `PHAZOR_STATE_STOPPED` en `phazor_reconfigure_buffers` y modelo de hilos documentado en `engine_c/include/phazor_ng.h`. Verificado con ThreadSanitizer (0 carreras, 8 080 128 frames empujados / 7 984 128 renderizados en 2 s), ASan+UBSan y 25 suites en Release/Debug.

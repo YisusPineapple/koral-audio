@@ -228,6 +228,24 @@ float phazor_rg_effective_linear_gain(const phazor_rg_config_t *rg);
 uint32_t phazor_diagnose_bitperfect(const phazor_ctx_t *ctx);
 bool phazor_can_use_direct_dsd(const phazor_ctx_t *ctx);
 
+/*
+ * Thread model:
+ * - SPSC rings (primary and next_track): at most one producer thread may call
+ *   phazor_push_primary_pcm, phazor_push_next_pcm, and phazor_mark_primary_eos;
+ *   at most one consumer (audio) thread may call phazor_render_frames.
+ *   read_pos, write_pos, and eos use C11 atomics (acquire/release); no mutex,
+ *   malloc, or I/O occurs in push or render paths.
+ * - ctx->state and ctx->frames_rendered are atomic.
+ * - phazor_reconfigure_buffers requires PHAZOR_STATE_STOPPED (returns false
+ *   otherwise) and must not run concurrently with push, render, or destroy.
+ * - phazor_stop(ctx, false) clears the rings and must not race with active
+ *   push or render calls.
+ * - phazor_set_config, phazor_set_eq, phazor_set_bs2b, phazor_set_replaygain,
+ *   and phazor_mark_primary_eos(..., crossfade_into_next=true) are not yet
+ *   lock-free double-buffered; synchronize externally or call while stopped.
+ * - Gapless/crossfade promotion swaps primary and next_track on the consumer
+ *   thread; ensure no concurrent push to next_track during promotion.
+ */
 /* Playback & Ring Buffer Control */
 void phazor_play(phazor_ctx_t *ctx);
 void phazor_pause(phazor_ctx_t *ctx, bool smooth_fade);
@@ -262,6 +280,7 @@ phazor_ctx_t *phazor_create_with_profile(uint32_t sample_rate,
 
 /* Runtime Memory & Buffer Parameter Tuning (C17/C++20 live reconfiguration) */
 void phazor_get_default_buffer_params(phazor_perf_mode_t perf_mode, phazor_runtime_buffer_params_t *out_params);
+/* Returns false if ctx is not in PHAZOR_STATE_STOPPED. */
 bool phazor_reconfigure_buffers(phazor_ctx_t *ctx, const phazor_runtime_buffer_params_t *params);
 void phazor_get_buffer_params(const phazor_ctx_t *ctx, phazor_runtime_buffer_params_t *out_params);
 size_t phazor_estimate_runtime_ram_bytes(const phazor_ctx_t *ctx);

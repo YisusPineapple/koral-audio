@@ -3,6 +3,7 @@
 #endif
 #include "phazor_ng.h"
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef __linux__
@@ -51,17 +52,17 @@ void phazor_rg_apply(const phazor_rg_config_t *rg, float *interleaved, size_t fr
 
 typedef struct {
   float *data;
-  size_t capacity_frames;
-  size_t read_pos;
-  size_t write_pos;
-  size_t count;
+  size_t capacity_frames; /* Usable frames exposed to callers */
+  size_t slot_count;      /* capacity_frames + 1 (sentinel slot for SPSC) */
+  _Atomic size_t read_pos;
+  _Atomic size_t write_pos;
   uint8_t channels;
-  bool eos;
+  _Atomic bool eos;
 } phazor_ring_t;
 
 struct phazor_ctx {
   phazor_config_t cfg;
-  phazor_state_t state;
+  _Atomic phazor_state_t state;
   phazor_eq_bank_t eq;
   phazor_bs2b_state_t bs2b;
   phazor_rg_config_t rg;
@@ -80,20 +81,28 @@ struct phazor_ctx {
   size_t preroll_remaining_frames;
 
   float peak_levels[PHAZOR_MAX_CHANNELS];
-  uint64_t frames_rendered;
+  _Atomic uint64_t frames_rendered;
 };
 
+static size_t ring_available_frames(const phazor_ring_t *r) {
+  if (!r || r->slot_count == 0) return 0;
+  size_t rd = atomic_load_explicit(&r->read_pos, memory_order_acquire);
+  size_t wr = atomic_load_explicit(&r->write_pos, memory_order_acquire);
+  return (wr >= rd) ? (wr - rd) : (r->slot_count - rd + wr);
+}
+
 static bool ring_init(phazor_ring_t *r, size_t capacity_frames, uint8_t channels) {
-  if (channels == 0 || capacity_frames == 0 || capacity_frames > SIZE_MAX / (size_t)channels) {
+  if (channels == 0 || capacity_frames == 0 || capacity_frames >= SIZE_MAX ||
+      (capacity_frames + 1U) > SIZE_MAX / (size_t)channels) {
     return false;
   }
   r->capacity_frames = capacity_frames;
+  r->slot_count = capacity_frames + 1U;
   r->channels = channels;
-  r->read_pos = 0;
-  r->write_pos = 0;
-  r->count = 0;
-  r->eos = false;
-  r->data = (float *)calloc(capacity_frames * (size_t)channels, sizeof(float));
+  atomic_init(&r->read_pos, 0);
+  atomic_init(&r->write_pos, 0);
+  atomic_init(&r->eos, false);
+  r->data = (float *)calloc(r->slot_count * (size_t)channels, sizeof(float));
   return r->data != NULL;
 }
 
@@ -101,41 +110,72 @@ static void ring_free(phazor_ring_t *r) {
   free(r->data);
   r->data = NULL;
   r->capacity_frames = 0;
-  r->read_pos = 0;
-  r->write_pos = 0;
-  r->count = 0;
-  r->eos = false;
+  r->slot_count = 0;
+  atomic_store_explicit(&r->read_pos, 0, memory_order_relaxed);
+  atomic_store_explicit(&r->write_pos, 0, memory_order_relaxed);
+  atomic_store_explicit(&r->eos, false, memory_order_relaxed);
 }
 
 static void ring_clear(phazor_ring_t *r) {
-  r->read_pos = 0;
-  r->write_pos = 0;
-  r->count = 0;
-  r->eos = false;
+  atomic_store_explicit(&r->read_pos, 0, memory_order_release);
+  atomic_store_explicit(&r->write_pos, 0, memory_order_release);
+  atomic_store_explicit(&r->eos, false, memory_order_release);
+}
+
+static void ring_swap(phazor_ring_t *a, phazor_ring_t *b) {
+  float *tmp_data = a->data;
+  size_t tmp_cap = a->capacity_frames;
+  size_t tmp_slots = a->slot_count;
+  uint8_t tmp_ch = a->channels;
+  size_t tmp_rd = atomic_load_explicit(&a->read_pos, memory_order_relaxed);
+  size_t tmp_wr = atomic_load_explicit(&a->write_pos, memory_order_relaxed);
+  bool tmp_eos = atomic_load_explicit(&a->eos, memory_order_relaxed);
+
+  a->data = b->data;
+  a->capacity_frames = b->capacity_frames;
+  a->slot_count = b->slot_count;
+  a->channels = b->channels;
+  atomic_store_explicit(&a->read_pos, atomic_load_explicit(&b->read_pos, memory_order_relaxed), memory_order_relaxed);
+  atomic_store_explicit(&a->write_pos, atomic_load_explicit(&b->write_pos, memory_order_relaxed), memory_order_relaxed);
+  atomic_store_explicit(&a->eos, atomic_load_explicit(&b->eos, memory_order_relaxed), memory_order_relaxed);
+
+  b->data = tmp_data;
+  b->capacity_frames = tmp_cap;
+  b->slot_count = tmp_slots;
+  b->channels = tmp_ch;
+  atomic_store_explicit(&b->read_pos, tmp_rd, memory_order_relaxed);
+  atomic_store_explicit(&b->write_pos, tmp_wr, memory_order_relaxed);
+  atomic_store_explicit(&b->eos, tmp_eos, memory_order_relaxed);
 }
 
 static size_t ring_push(phazor_ring_t *r, const float *frames, size_t frame_count) {
-  if (!r->data || frame_count == 0) return 0;
-  size_t free_frames = r->capacity_frames - r->count;
+  if (!r->data || r->slot_count == 0 || frame_count == 0) return 0;
+  size_t wr = atomic_load_explicit(&r->write_pos, memory_order_relaxed);
+  size_t rd = atomic_load_explicit(&r->read_pos, memory_order_acquire);
+  size_t used = (wr >= rd) ? (wr - rd) : (r->slot_count - rd + wr);
+  size_t free_frames = r->capacity_frames - used;
   size_t to_write = frame_count < free_frames ? frame_count : free_frames;
+  if (to_write == 0) return 0;
   for (size_t i = 0; i < to_write; ++i) {
-    size_t idx = ((r->write_pos + i) % r->capacity_frames) * r->channels;
+    size_t idx = ((wr + i) % r->slot_count) * r->channels;
     memcpy(&r->data[idx], &frames[i * r->channels], sizeof(float) * r->channels);
   }
-  r->write_pos = (r->write_pos + to_write) % r->capacity_frames;
-  r->count += to_write;
+  atomic_store_explicit(&r->write_pos, (wr + to_write) % r->slot_count, memory_order_release);
   return to_write;
 }
 
 static size_t ring_pop(phazor_ring_t *r, float *out, size_t frame_count) {
-  if (!r->data || frame_count == 0) return 0;
-  size_t to_read = frame_count < r->count ? frame_count : r->count;
+  if (!r->data || r->slot_count == 0 || frame_count == 0) return 0;
+  size_t rd = atomic_load_explicit(&r->read_pos, memory_order_relaxed);
+  size_t wr = atomic_load_explicit(&r->write_pos, memory_order_acquire);
+  size_t avail = (wr >= rd) ? (wr - rd) : (r->slot_count - rd + wr);
+  size_t to_read = frame_count < avail ? frame_count : avail;
+  if (to_read == 0) return 0;
   for (size_t i = 0; i < to_read; ++i) {
-    size_t idx = ((r->read_pos + i) % r->capacity_frames) * r->channels;
+    size_t idx = ((rd + i) % r->slot_count) * r->channels;
     memcpy(&out[i * r->channels], &r->data[idx], sizeof(float) * r->channels);
   }
-  r->read_pos = (r->read_pos + to_read) % r->capacity_frames;
-  r->count -= to_read;
+  atomic_store_explicit(&r->read_pos, (rd + to_read) % r->slot_count, memory_order_release);
   return to_read;
 }
 
@@ -180,7 +220,8 @@ phazor_ctx_t *phazor_create_with_profile(uint32_t sample_rate,
   ctx->cfg.channels = channels;
   ctx->cfg.backend = backend;
   ctx->cfg.perf_mode = perf_mode;
-  ctx->state = PHAZOR_STATE_STOPPED;
+  atomic_init(&ctx->state, PHAZOR_STATE_STOPPED);
+  atomic_init(&ctx->frames_rendered, 0);
 
   phazor_eq_bank_init(&ctx->eq, sample_rate);
   phazor_bs2b_init(&ctx->bs2b, sample_rate);
@@ -294,35 +335,38 @@ bool phazor_can_use_direct_dsd(const phazor_ctx_t *ctx) {
 
 void phazor_play(phazor_ctx_t *ctx) {
   if (!ctx) return;
-  if (ctx->state == PHAZOR_STATE_STOPPED && ctx->cfg.preroll_silence_ms > 0) {
+  phazor_state_t st = atomic_load_explicit(&ctx->state, memory_order_acquire);
+  if (st == PHAZOR_STATE_STOPPED && ctx->cfg.preroll_silence_ms > 0) {
     ctx->preroll_remaining_frames =
         (size_t)((uint64_t)ctx->cfg.sample_rate * ctx->cfg.preroll_silence_ms / 1000);
   }
-  ctx->state = PHAZOR_STATE_PLAYING;
   ctx->fade_remaining_frames = 0;
+  atomic_store_explicit(&ctx->state, PHAZOR_STATE_PLAYING, memory_order_release);
 }
 
 void phazor_pause(phazor_ctx_t *ctx, bool smooth_fade) {
   if (!ctx) return;
-  if (smooth_fade && ctx->cfg.fade_pause_ms > 0 && ctx->state == PHAZOR_STATE_PLAYING && !ctx->cfg.target_bit_perfect) {
+  phazor_state_t st = atomic_load_explicit(&ctx->state, memory_order_acquire);
+  if (smooth_fade && ctx->cfg.fade_pause_ms > 0 && st == PHAZOR_STATE_PLAYING && !ctx->cfg.target_bit_perfect) {
     ctx->fade_total_frames =
         (size_t)((uint64_t)ctx->cfg.sample_rate * ctx->cfg.fade_pause_ms / 1000);
     ctx->fade_remaining_frames = ctx->fade_total_frames;
-    ctx->state = PHAZOR_STATE_FADEOUT_PAUSE;
+    atomic_store_explicit(&ctx->state, PHAZOR_STATE_FADEOUT_PAUSE, memory_order_release);
   } else {
-    ctx->state = PHAZOR_STATE_PAUSED;
+    atomic_store_explicit(&ctx->state, PHAZOR_STATE_PAUSED, memory_order_release);
   }
 }
 
 void phazor_stop(phazor_ctx_t *ctx, bool smooth_fade) {
   if (!ctx) return;
-  if (smooth_fade && ctx->cfg.fade_pause_ms > 0 && ctx->state == PHAZOR_STATE_PLAYING && !ctx->cfg.target_bit_perfect) {
+  phazor_state_t st = atomic_load_explicit(&ctx->state, memory_order_acquire);
+  if (smooth_fade && ctx->cfg.fade_pause_ms > 0 && st == PHAZOR_STATE_PLAYING && !ctx->cfg.target_bit_perfect) {
     ctx->fade_total_frames =
         (size_t)((uint64_t)ctx->cfg.sample_rate * ctx->cfg.fade_pause_ms / 1000);
     ctx->fade_remaining_frames = ctx->fade_total_frames;
-    ctx->state = PHAZOR_STATE_FADEOUT_STOP;
+    atomic_store_explicit(&ctx->state, PHAZOR_STATE_FADEOUT_STOP, memory_order_release);
   } else {
-    ctx->state = PHAZOR_STATE_STOPPED;
+    atomic_store_explicit(&ctx->state, PHAZOR_STATE_STOPPED, memory_order_release);
     ring_clear(&ctx->primary);
     ring_clear(&ctx->next_track);
     ctx->crossfading = false;
@@ -330,7 +374,7 @@ void phazor_stop(phazor_ctx_t *ctx, bool smooth_fade) {
 }
 
 phazor_state_t phazor_get_state(const phazor_ctx_t *ctx) {
-  return ctx ? ctx->state : PHAZOR_STATE_STOPPED;
+  return ctx ? atomic_load_explicit(&ctx->state, memory_order_acquire) : PHAZOR_STATE_STOPPED;
 }
 
 size_t phazor_push_primary_pcm(phazor_ctx_t *ctx, const float *interleaved_frames, size_t frame_count) {
@@ -345,15 +389,16 @@ size_t phazor_push_next_pcm(phazor_ctx_t *ctx, const float *interleaved_frames, 
 
 void phazor_mark_primary_eos(phazor_ctx_t *ctx, bool crossfade_into_next) {
   if (!ctx) return;
-  ctx->primary.eos = true;
+  atomic_store_explicit(&ctx->primary.eos, true, memory_order_release);
   if (crossfade_into_next && ctx->cfg.crossfade_ms > 0 && !ctx->cfg.target_bit_perfect &&
-      !ctx->crossfading && ctx->next_track.count > 0) {
+      !ctx->crossfading && ring_available_frames(&ctx->next_track) > 0) {
     uint32_t xf_ms = ctx->cfg.crossfade_ms;
     if (ctx->cfg.perf_mode == PHAZOR_PERF_LOW_SPEC && xf_ms > 4000U) {
       xf_ms = 4000U;
     }
     size_t xf_frames = (size_t)((uint64_t)ctx->cfg.sample_rate * xf_ms / 1000);
-    if (xf_frames > ctx->primary.count) xf_frames = ctx->primary.count;
+    size_t primary_avail = ring_available_frames(&ctx->primary);
+    if (xf_frames > primary_avail) xf_frames = primary_avail;
     if (xf_frames > 0) {
       ctx->crossfading = true;
       ctx->crossfade_total_frames = xf_frames;
@@ -363,9 +408,7 @@ void phazor_mark_primary_eos(phazor_ctx_t *ctx, bool crossfade_into_next) {
 }
 
 static void promote_next_to_primary(phazor_ctx_t *ctx) {
-  phazor_ring_t tmp = ctx->primary;
-  ctx->primary = ctx->next_track;
-  ctx->next_track = tmp;
+  ring_swap(&ctx->primary, &ctx->next_track);
   ring_clear(&ctx->next_track);
   ctx->crossfading = false;
   ctx->crossfade_elapsed_frames = 0;
@@ -380,7 +423,8 @@ size_t phazor_render_frames(phazor_ctx_t *ctx, float *out_interleaved, size_t fr
   }
   memset(out_interleaved, 0, frame_count * (size_t)ch * sizeof(float));
 
-  if (ctx->state == PHAZOR_STATE_STOPPED || ctx->state == PHAZOR_STATE_PAUSED) {
+  phazor_state_t st = atomic_load_explicit(&ctx->state, memory_order_acquire);
+  if (st == PHAZOR_STATE_STOPPED || st == PHAZOR_STATE_PAUSED) {
     return frame_count;
   }
 
@@ -398,8 +442,10 @@ size_t phazor_render_frames(phazor_ctx_t *ctx, float *out_interleaved, size_t fr
     if (ctx->crossfading) {
       size_t remain_xf = ctx->crossfade_total_frames - ctx->crossfade_elapsed_frames;
       size_t chunk = needed < remain_xf ? needed : remain_xf;
-      if (chunk > ctx->primary.count) chunk = ctx->primary.count;
-      if (chunk > ctx->next_track.count) chunk = ctx->next_track.count;
+      size_t primary_avail = ring_available_frames(&ctx->primary);
+      size_t next_avail = ring_available_frames(&ctx->next_track);
+      if (chunk > primary_avail) chunk = primary_avail;
+      if (chunk > next_avail) chunk = next_avail;
 
       if (chunk == 0) {
         promote_next_to_primary(ctx);
@@ -435,7 +481,7 @@ size_t phazor_render_frames(phazor_ctx_t *ctx, float *out_interleaved, size_t fr
       size_t got = ring_pop(&ctx->primary, dst, needed);
       offset += got;
       if (got < needed) {
-        if (ctx->primary.eos && ctx->cfg.gapless_enabled && ctx->next_track.count > 0) {
+        if (atomic_load_explicit(&ctx->primary.eos, memory_order_acquire) && ctx->cfg.gapless_enabled && ring_available_frames(&ctx->next_track) > 0) {
           promote_next_to_primary(ctx);
         } else {
           break;
@@ -453,7 +499,8 @@ size_t phazor_render_frames(phazor_ctx_t *ctx, float *out_interleaved, size_t fr
     float vol = ctx->cfg.volume;
     for (size_t f = 0; f < frame_count; ++f) {
       float fade_mul = 1.0f;
-      if (ctx->state == PHAZOR_STATE_FADEOUT_PAUSE || ctx->state == PHAZOR_STATE_FADEOUT_STOP) {
+      phazor_state_t cur_st = atomic_load_explicit(&ctx->state, memory_order_acquire);
+      if (cur_st == PHAZOR_STATE_FADEOUT_PAUSE || cur_st == PHAZOR_STATE_FADEOUT_STOP) {
         if (ctx->fade_remaining_frames > 0 && ctx->fade_total_frames > 0) {
           fade_mul = (float)ctx->fade_remaining_frames / (float)ctx->fade_total_frames;
           ctx->fade_remaining_frames--;
@@ -467,12 +514,13 @@ size_t phazor_render_frames(phazor_ctx_t *ctx, float *out_interleaved, size_t fr
       }
     }
 
-    if ((ctx->state == PHAZOR_STATE_FADEOUT_PAUSE || ctx->state == PHAZOR_STATE_FADEOUT_STOP) &&
+    phazor_state_t end_st = atomic_load_explicit(&ctx->state, memory_order_acquire);
+    if ((end_st == PHAZOR_STATE_FADEOUT_PAUSE || end_st == PHAZOR_STATE_FADEOUT_STOP) &&
         ctx->fade_remaining_frames == 0) {
-      if (ctx->state == PHAZOR_STATE_FADEOUT_PAUSE) {
-        ctx->state = PHAZOR_STATE_PAUSED;
+      if (end_st == PHAZOR_STATE_FADEOUT_PAUSE) {
+        atomic_store_explicit(&ctx->state, PHAZOR_STATE_PAUSED, memory_order_release);
       } else {
-        ctx->state = PHAZOR_STATE_STOPPED;
+        atomic_store_explicit(&ctx->state, PHAZOR_STATE_STOPPED, memory_order_release);
         ring_clear(&ctx->primary);
         ring_clear(&ctx->next_track);
       }
@@ -488,7 +536,7 @@ size_t phazor_render_frames(phazor_ctx_t *ctx, float *out_interleaved, size_t fr
       if (a > ctx->peak_levels[c]) ctx->peak_levels[c] = a;
     }
   }
-  ctx->frames_rendered += frame_count;
+  atomic_store_explicit(&ctx->frames_rendered, atomic_load_explicit(&ctx->frames_rendered, memory_order_relaxed) + frame_count, memory_order_relaxed);
   return frame_count;
 }
 
@@ -498,7 +546,7 @@ void phazor_get_peak_levels(const phazor_ctx_t *ctx, float out_peaks[PHAZOR_MAX_
 }
 
 uint64_t phazor_get_frames_rendered(const phazor_ctx_t *ctx) {
-  return ctx ? ctx->frames_rendered : 0;
+  return ctx ? atomic_load_explicit(&ctx->frames_rendered, memory_order_relaxed) : 0;
 }
 
 size_t phazor_get_ring_capacity_frames(const phazor_ctx_t *ctx) {
@@ -587,9 +635,10 @@ static bool ring_resize_preserve(phazor_ring_t *r, size_t new_capacity_frames) {
   if (!ring_init(&next_ring, new_capacity_frames, r->channels)) {
     return false;
   }
-  next_ring.eos = r->eos;
+  atomic_store_explicit(&next_ring.eos, atomic_load_explicit(&r->eos, memory_order_relaxed), memory_order_relaxed);
 
-  size_t to_copy = r->count < new_capacity_frames ? r->count : new_capacity_frames;
+  size_t avail = ring_available_frames(r);
+  size_t to_copy = avail < new_capacity_frames ? avail : new_capacity_frames;
   float chunk[256 * PHAZOR_MAX_CHANNELS];
   size_t copied = 0;
   while (copied < to_copy) {
@@ -602,12 +651,21 @@ static bool ring_resize_preserve(phazor_ring_t *r, size_t new_capacity_frames) {
   }
 
   ring_free(r);
-  *r = next_ring;
+  r->data = next_ring.data;
+  r->capacity_frames = next_ring.capacity_frames;
+  r->slot_count = next_ring.slot_count;
+  r->channels = next_ring.channels;
+  atomic_store_explicit(&r->read_pos, atomic_load_explicit(&next_ring.read_pos, memory_order_relaxed), memory_order_relaxed);
+  atomic_store_explicit(&r->write_pos, atomic_load_explicit(&next_ring.write_pos, memory_order_relaxed), memory_order_relaxed);
+  atomic_store_explicit(&r->eos, atomic_load_explicit(&next_ring.eos, memory_order_relaxed), memory_order_relaxed);
   return true;
 }
 
 bool phazor_reconfigure_buffers(phazor_ctx_t *ctx, const phazor_runtime_buffer_params_t *params) {
   if (!ctx || !params) return false;
+  if (atomic_load_explicit(&ctx->state, memory_order_acquire) != PHAZOR_STATE_STOPPED) {
+    return false;
+  }
   phazor_runtime_buffer_params_t clean;
   memset(&clean, 0, sizeof(clean));
   clean.ring_buffer_ms = clamp_u32(params->ring_buffer_ms, 1000U, 12000U);
