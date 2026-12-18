@@ -11,6 +11,8 @@
 
 namespace koral {
 
+class LibraryStore;
+
 enum class PlaylistExportFormat {
   M3u8,
   Pls,
@@ -28,12 +30,16 @@ struct OfflinePlaylist {
 
 class PlaylistCueManager {
 public:
+  explicit PlaylistCueManager(LibraryStore *id_store = nullptr) : id_store_(id_store) {}
+  void bind_library_store(LibraryStore *id_store) { id_store_ = id_store; }
+
   uint64_t create_playlist(const std::string &name);
   bool rename_playlist(uint64_t playlist_id, const std::string &new_name);
   bool delete_playlist(uint64_t playlist_id);
 
   OfflinePlaylist *find_playlist(uint64_t playlist_id);
   const OfflinePlaylist *find_playlist(uint64_t playlist_id) const;
+  const OfflinePlaylist *find_playlist_by_source(const std::string &source_file) const;
   const std::vector<OfflinePlaylist> &playlists() const { return playlists_; }
 
   bool add_track(uint64_t playlist_id, Track track);
@@ -60,8 +66,9 @@ public:
                                                  const std::string &ref_path);
 
 private:
+  LibraryStore *id_store_ = nullptr;
   uint64_t next_playlist_id_ = 1;
-  uint64_t next_track_id_ = 1;
+  uint64_t fallback_track_id_ = 1;
   std::vector<OfflinePlaylist> playlists_;
 };
 

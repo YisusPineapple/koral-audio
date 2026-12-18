@@ -1,4 +1,7 @@
 #include "koral/library_store.hpp"
+#include "koral/codec_registry.hpp"
+#include "koral/playlist_cue_manager.hpp"
+#include "koral/tag_io.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -18,9 +21,45 @@ static std::string norm_key(std::string s) {
   return s;
 }
 
+uint64_t LibraryStore::allocate_track_id() {
+  while (find_track(next_track_id_) != nullptr) {
+    ++next_track_id_;
+  }
+  return next_track_id_++;
+}
+
+std::string LibraryStore::normalize_track_path(const std::string &path) {
+  if (path.empty()) return "";
+  std::string clean = path;
+  std::replace(clean.begin(), clean.end(), '\\', '/');
+  return fs::path(clean).lexically_normal().generic_string();
+}
+
+std::string LibraryStore::track_identity_key(const Track &track) {
+  std::string norm_path = normalize_track_path(track.path);
+  if (norm_path.empty()) return "";
+  if (track.source == SourceType::CueSubtrack) {
+    return "cue|" + norm_path + "|" + std::to_string(track.start_ms) + "|" +
+           std::to_string(track.end_ms);
+  }
+  return "file|" + norm_path;
+}
+
+bool LibraryStore::contains_track_identity(const Track &track) const {
+  std::string key = track_identity_key(track);
+  return !key.empty() && identity_to_id_.find(key) != identity_to_id_.end();
+}
+
 uint64_t LibraryStore::add_track(Track track) {
-  if (track.id == 0) {
-    track.id = next_track_id_++;
+  std::string key = track_identity_key(track);
+  if (!key.empty()) {
+    auto existing = identity_to_id_.find(key);
+    if (existing != identity_to_id_.end()) {
+      return existing->second;
+    }
+  }
+  if (track.id == 0 || find_track(track.id) != nullptr) {
+    track.id = allocate_track_id();
   } else if (track.id >= next_track_id_) {
     next_track_id_ = track.id + 1;
   }
@@ -28,7 +67,110 @@ uint64_t LibraryStore::add_track(Track track) {
     track.codec = detect_codec_from_extension(track.extension);
   }
   tracks_.push_back(std::move(track));
-  return tracks_.back().id;
+  const uint64_t assigned_id = tracks_.back().id;
+  if (!key.empty()) {
+    identity_to_id_.emplace(std::move(key), assigned_id);
+  }
+  return assigned_id;
+}
+
+size_t LibraryStore::scan_directory(const std::string &dir_path, PlaylistCueManager *pl_mgr) {
+  fs::path dir(dir_path);
+  std::error_code ec;
+  if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return 0;
+
+  PlaylistCueManager fallback_mgr(this);
+  PlaylistCueManager *active_mgr = pl_mgr ? pl_mgr : &fallback_mgr;
+  active_mgr->bind_library_store(this);
+
+  std::vector<fs::path> entries;
+  for (auto it = fs::recursive_directory_iterator(dir, ec);
+       it != fs::recursive_directory_iterator(); it.increment(ec)) {
+    if (ec || !it->is_regular_file(ec)) continue;
+    entries.push_back(it->path());
+  }
+  std::sort(entries.begin(), entries.end(), [](const fs::path &a, const fs::path &b) {
+    return normalize_track_path(a.string()) < normalize_track_path(b.string());
+  });
+
+  size_t imported = 0;
+  std::unordered_set<std::string> cue_referenced_paths;
+
+  /* Pass 1: expand .cue sheets in deterministic order and collect referenced media files */
+  for (const auto &p : entries) {
+    if (norm_key(p.extension().string()) != ".cue") continue;
+    std::string norm_cue = normalize_track_path(p.string());
+    const OfflinePlaylist *existing_pl = active_mgr->find_playlist_by_source(norm_cue);
+    if (!existing_pl) {
+      std::ifstream ifs(p, std::ios::binary);
+      if (!ifs) continue;
+      std::string cue_text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+      if (cue_text.empty()) continue;
+      uint64_t pid = active_mgr->import_from_text(
+          p.stem().string(), norm_cue, cue_text, normalize_track_path(p.parent_path().string()));
+      existing_pl = active_mgr->find_playlist(pid);
+    }
+    if (existing_pl) {
+      for (const auto &subtrack : existing_pl->tracks) {
+        std::string norm_ref = normalize_track_path(subtrack.path);
+        if (!norm_ref.empty()) {
+          cue_referenced_paths.insert(std::move(norm_ref));
+        }
+        if (!contains_track_identity(subtrack)) {
+          add_track(subtrack);
+          ++imported;
+        }
+      }
+    }
+  }
+
+  /* Pass 2: index standalone audio files not referenced by any .cue sheet */
+  for (const auto &p : entries) {
+    std::string ext = p.extension().string();
+    if (norm_key(ext) == ".cue") continue;
+    auto codec = detect_codec_from_extension(ext);
+    if (codec == AudioCodecFamily::Unknown) continue;
+
+    std::string norm_path = normalize_track_path(p.string());
+    if (cue_referenced_paths.find(norm_path) != cue_referenced_paths.end()) {
+      continue;
+    }
+
+    Track t;
+    t.source = SourceType::LocalFile;
+    t.path = norm_path;
+    t.filename = p.filename().string();
+    t.extension = ext;
+    t.folder = p.parent_path().filename().string();
+    t.title = p.stem().string();
+    t.album = t.folder;
+    t.codec = codec;
+    t.file_size_bytes = fs::file_size(p, ec);
+
+    if (contains_track_identity(t)) {
+      continue;
+    }
+
+    std::ifstream hdr_file(p, std::ios::binary);
+    if (hdr_file) {
+      uint8_t buf[512]{};
+      hdr_file.read(reinterpret_cast<char *>(buf), sizeof(buf));
+      auto n = static_cast<size_t>(hdr_file.gcount());
+      if (n > 0) {
+        auto probe = CodecRegistry::probe_magic_header({buf, n}, ext);
+        if (probe.codec != AudioCodecFamily::Unknown) {
+          t.codec = probe.codec;
+        }
+      }
+    }
+    if (t.codec == AudioCodecFamily::Wav) {
+      TagTools::inspect_wav_header(t.path, t);
+    }
+    add_track(std::move(t));
+    ++imported;
+  }
+
+  return imported;
 }
 
 Track *LibraryStore::find_track(uint64_t id) {
@@ -200,7 +342,9 @@ bool LibraryStore::save_atomic(const std::string &state_file_path) const {
           << t.track_number << "\t" << t.duration_ms << "\t" << t.sample_rate << "\t" << t.bit_depth << "\t"
           << static_cast<int>(t.channels) << "\t" << t.play_count << "\t" << t.skip_count << "\t"
           << static_cast<int>(t.rating) << "\t" << (t.loved ? 1 : 0) << "\t" << (t.blocked ? 1 : 0) << "\t"
-          << (t.missing ? 1 : 0) << "\t" << escape_field(t.content_fingerprint) << "\n";
+          << (t.missing ? 1 : 0) << "\t" << escape_field(t.content_fingerprint) << "\t"
+          << static_cast<int>(t.source) << "\t" << t.start_ms << "\t" << t.end_ms << "\t"
+          << escape_field(t.cue_sheet_path) << "\n";
       if (t.silence_scanned) {
         ofs << "SIL\t" << t.id << "\t" << t.leading_silence_ms << "\t" << t.trailing_silence_ms << "\t"
             << t.low_energy_tail_ms << "\t" << (t.abrupt_ending ? 1 : 0) << "\t"
@@ -286,6 +430,7 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
 
   tracks_.clear();
   playlists_.clear();
+  identity_to_id_.clear();
   std::string line;
   constexpr size_t kMaxStateLines = 500000;
   constexpr size_t kMaxPlaylistRefs = 100000;
@@ -324,7 +469,18 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
       t.blocked = (cols[19] == "1");
       t.missing = (cols[20] == "1");
       t.content_fingerprint = unescape_field(cols[21]);
+      if (cols.size() >= 26) {
+        const uint32_t src_val = safe_u32(cols[22], 0);
+        if (src_val <= static_cast<uint32_t>(SourceType::Subsonic)) {
+          t.source = static_cast<SourceType>(src_val);
+        }
+        t.start_ms = safe_u64(cols[23], 0);
+        t.end_ms = safe_u64(cols[24], 0);
+        t.cue_sheet_path = unescape_field(cols[25]);
+      }
       if (t.id >= next_track_id_) next_track_id_ = t.id + 1;
+      std::string key = track_identity_key(t);
+      if (!key.empty()) identity_to_id_.emplace(std::move(key), t.id);
       tracks_.push_back(std::move(t));
     } else if (cols[0] == "SIL" && cols.size() >= 9) {
       apply_silence_scan(

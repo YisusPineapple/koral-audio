@@ -8,6 +8,8 @@
 
 namespace koral {
 
+class PlaylistCueManager;
+
 struct Playlist {
   uint64_t id = 0;
   std::string name;
@@ -29,7 +31,13 @@ struct LibraryRepairReport {
 
 class LibraryStore {
 public:
+  uint64_t allocate_track_id();
+  static std::string normalize_track_path(const std::string &path);
+  static std::string track_identity_key(const Track &track);
+  bool contains_track_identity(const Track &track) const;
+
   uint64_t add_track(Track track);
+  size_t scan_directory(const std::string &dir_path, PlaylistCueManager *pl_mgr = nullptr);
   Track *find_track(uint64_t id);
   const Track *find_track(uint64_t id) const;
   const std::vector<Track> &tracks() const { return tracks_; }
@@ -68,6 +76,7 @@ private:
   uint64_t next_playlist_id_ = 1;
   std::vector<Track> tracks_;
   std::vector<Playlist> playlists_;
+  std::unordered_map<std::string, uint64_t> identity_to_id_;
 };
 
 } // namespace koral

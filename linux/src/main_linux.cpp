@@ -122,75 +122,10 @@ LinuxPaths resolve_xdg_paths(const char *argv0, bool force_portable) {
   return p;
 }
 
-std::string read_text_file(const fs::path &p) {
-  std::ifstream ifs(p, std::ios::binary);
-  if (!ifs) return "";
-  return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-}
-
 size_t scan_offline_folder(const fs::path &dir,
                            koral::LibraryStore &store,
                            koral::PlaylistCueManager &pl_mgr) {
-  if (!fs::exists(dir) || !fs::is_directory(dir)) return 0;
-  size_t imported = 0;
-  std::error_code ec;
-  for (auto it = fs::recursive_directory_iterator(dir, ec);
-       it != fs::recursive_directory_iterator(); it.increment(ec)) {
-    if (ec || !it->is_regular_file(ec)) continue;
-    std::string ext = it->path().extension().string();
-    std::string lower_ext = to_lower_copy(ext);
-
-    if (lower_ext == ".cue") {
-      std::string cue_text = read_text_file(it->path());
-      if (!cue_text.empty()) {
-        uint64_t pid = pl_mgr.import_from_text(it->path().stem().string(),
-                                               it->path().string(),
-                                               cue_text,
-                                               it->path().parent_path().string());
-        if (const auto *pl = pl_mgr.find_playlist(pid)) {
-          for (auto subtrack : pl->tracks) {
-            store.add_track(std::move(subtrack));
-            imported++;
-          }
-        }
-      }
-      continue;
-    }
-
-    auto codec = koral::detect_codec_from_extension(ext);
-    if (codec == koral::AudioCodecFamily::Unknown) continue;
-
-    koral::Track t;
-    t.path = it->path().string();
-    t.filename = it->path().filename().string();
-    t.extension = ext;
-    t.folder = it->path().parent_path().filename().string();
-    t.title = it->path().stem().string();
-    t.album = t.folder;
-    t.codec = codec;
-    t.file_size_bytes = it->file_size(ec);
-
-    /* Probe header bytes for MP4/MKV/Ogg/AC4/EAC3/ALAC disambiguation */
-    std::ifstream hdr_file(it->path(), std::ios::binary);
-    if (hdr_file) {
-      uint8_t buf[512]{};
-      hdr_file.read(reinterpret_cast<char *>(buf), sizeof(buf));
-      auto n = static_cast<size_t>(hdr_file.gcount());
-      if (n > 0) {
-        auto probe = koral::CodecRegistry::probe_magic_header({buf, n}, ext);
-        if (probe.codec != koral::AudioCodecFamily::Unknown) {
-          t.codec = probe.codec;
-        }
-      }
-    }
-
-    if (t.codec == koral::AudioCodecFamily::Wav) {
-      koral::TagTools::inspect_wav_header(t.path, t);
-    }
-    store.add_track(std::move(t));
-    imported++;
-  }
-  return imported;
+  return store.scan_directory(dir.string(), &pl_mgr);
 }
 
 } // namespace
@@ -280,7 +215,7 @@ int main(int argc, char **argv) {
   fs::create_directories(paths.cache_dir, ec);
 
   koral::LibraryStore store;
-  koral::PlaylistCueManager pl_mgr;
+  koral::PlaylistCueManager pl_mgr(&store);
   fs::path state_path = paths.data_dir / "library.state";
   store.load_atomic(state_path.string());
 

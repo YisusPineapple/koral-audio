@@ -19,6 +19,7 @@
 namespace {
 
 struct AndroidRuntime {
+  AndroidRuntime() : playlist_mgr(&store) {}
   std::mutex mu;
   phazor_ctx_t *audio = nullptr;
   koral::LibraryStore store;

@@ -1001,6 +1001,103 @@ static void test_posix_rt_and_android_oboe_calibration() {
   phazor_destroy(ctx);
 }
 
+static void test_p1_3_single_id_generator_and_cue_scan_dedup() {
+  koral::LibraryStore store;
+  koral::Track seed;
+  seed.path = "/music/seed.flac";
+  seed.filename = "seed.flac";
+  seed.extension = ".flac";
+  seed.title = "Seed";
+  const uint64_t seed_id = store.add_track(seed);
+  CHECK(seed_id == 1);
+
+  koral::PlaylistCueManager mgr(&store);
+  const std::string cue_text =
+      "PERFORMER \"Artist\"\n"
+      "TITLE \"Album\"\n"
+      "FILE \"album.flac\" WAVE\n"
+      "  TRACK 01 AUDIO\n"
+      "    TITLE \"First\"\n"
+      "    INDEX 01 00:00:00\n"
+      "  TRACK 02 AUDIO\n"
+      "    TITLE \"Second\"\n"
+      "    INDEX 01 03:00:00\n";
+  const uint64_t pid = mgr.import_from_text("Album", "album.cue", cue_text, "/music/album", 360000);
+  const auto *pl = mgr.find_playlist(pid);
+  CHECK(pl != nullptr && pl->tracks.size() == 2);
+  CHECK(pl->tracks[0].id == 2 && pl->tracks[1].id == 3);
+
+  koral::Track colliding;
+  colliding.id = 1;
+  colliding.path = "/music/colliding.flac";
+  colliding.filename = "colliding.flac";
+  colliding.extension = ".flac";
+  const uint64_t reassigned = store.add_track(colliding);
+  CHECK(reassigned == 4);
+
+  const fs::path scan_dir = fs::temp_directory_path() / "koral_p1_3_scan_test";
+  std::error_code ec;
+  fs::remove_all(scan_dir, ec);
+  fs::create_directories(scan_dir, ec);
+  {
+    std::ofstream f_flac(scan_dir / "00_album.flac", std::ios::binary);
+    f_flac << "fLaC";
+    std::ofstream f_cue(scan_dir / "zz_album.cue", std::ios::binary);
+    f_cue << "PERFORMER \"Solaris\"\n"
+          << "TITLE \"Disc One\"\n"
+          << "FILE \"00_album.flac\" WAVE\n"
+          << "  TRACK 01 AUDIO\n"
+          << "    TITLE \"Opening\"\n"
+          << "    INDEX 01 00:00:00\n"
+          << "  TRACK 02 AUDIO\n"
+          << "    TITLE \"Closing\"\n"
+          << "    INDEX 01 02:30:00\n";
+    std::ofstream f_mp3(scan_dir / "single.mp3", std::ios::binary);
+    f_mp3 << "ID3";
+  }
+
+  koral::LibraryStore scan_store;
+  koral::PlaylistCueManager scan_pl_mgr(&scan_store);
+  const size_t first_count = scan_store.scan_directory(scan_dir.string(), &scan_pl_mgr);
+  CHECK(first_count == 3);
+  CHECK(scan_store.tracks().size() == 3);
+  CHECK(scan_pl_mgr.playlists().size() == 1);
+
+  const size_t second_count = scan_store.scan_directory(scan_dir.string(), &scan_pl_mgr);
+  CHECK(second_count == 0);
+  CHECK(scan_store.tracks().size() == 3);
+
+  std::unordered_set<uint64_t> ids;
+  size_t cue_count = 0;
+  for (const auto &t : scan_store.tracks()) {
+    const bool unique_id = ids.insert(t.id).second;
+    CHECK(unique_id);
+    if (t.filename == "00_album.flac") {
+      CHECK(t.source == koral::SourceType::CueSubtrack);
+      if (cue_count == 0) {
+        CHECK(t.track_number == 1 && t.title == "Opening");
+      } else {
+        CHECK(t.track_number == 2 && t.title == "Closing");
+      }
+      ++cue_count;
+    }
+  }
+  CHECK(cue_count == 2);
+
+  const fs::path p13_state = scan_dir / "library.state";
+  const bool p13_saved = scan_store.save_atomic(p13_state.string());
+  CHECK(p13_saved);
+  koral::LibraryStore reloaded_scan_store;
+  const bool p13_loaded = reloaded_scan_store.load_atomic(p13_state.string());
+  CHECK(p13_loaded);
+  koral::PlaylistCueManager reloaded_pl_mgr(&reloaded_scan_store);
+  const size_t third_count = reloaded_scan_store.scan_directory(scan_dir.string(), &reloaded_pl_mgr);
+  CHECK(third_count == 0);
+  CHECK(reloaded_scan_store.tracks().size() == 3);
+
+  fs::remove_all(scan_dir, ec);
+}
+
 int main() {
   test_phazor_eq_and_headroom();
   test_bs2b_and_replaygain_and_bitperfect();
@@ -1022,7 +1119,8 @@ int main() {
   test_linux_mpris2_notifications_and_extended_config();
   test_runtime_buffer_reconfiguration();
   test_posix_rt_and_android_oboe_calibration();
-  std::cout << "ALL 20 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+  test_p1_3_single_id_generator_and_cue_scan_dedup();
+  std::cout << "ALL 21 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
   return 0;
 }
 

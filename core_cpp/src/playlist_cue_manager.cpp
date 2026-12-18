@@ -1,4 +1,5 @@
 #include "koral/playlist_cue_manager.hpp"
+#include "koral/library_store.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -64,11 +65,22 @@ const OfflinePlaylist *PlaylistCueManager::find_playlist(uint64_t playlist_id) c
   return nullptr;
 }
 
+const OfflinePlaylist *PlaylistCueManager::find_playlist_by_source(const std::string &source_file) const {
+  const std::string norm_target = LibraryStore::normalize_track_path(source_file);
+  for (const auto &pl : playlists_) {
+    if (!pl.source_file.empty() &&
+        LibraryStore::normalize_track_path(pl.source_file) == norm_target) {
+      return &pl;
+    }
+  }
+  return nullptr;
+}
+
 bool PlaylistCueManager::add_track(uint64_t playlist_id, Track track) {
   OfflinePlaylist *pl = find_playlist(playlist_id);
   if (!pl) return false;
   if (track.id == 0) {
-    track.id = next_track_id_++;
+    track.id = id_store_ ? id_store_->allocate_track_id() : fallback_track_id_++;
   }
   if (track.codec == AudioCodecFamily::Unknown && !track.extension.empty()) {
     track.codec = detect_codec_from_extension(track.extension);
