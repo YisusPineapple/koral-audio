@@ -45,3 +45,7 @@ Base: commit 0e2575b (Koral Audio v1.0). Rama base: correcciones/baseline-nativo
 - [ ] P4.2 (pendiente): wrapper `gradlew` requiere ejecutar `gradle wrapper` en un entorno con Gradle instalado.
 - [ ] P2.1 (pendiente): carga asíncrona en segundo plano en la UI Android.
 - [ ] P0.1–P0.5 (pendiente): vendorizar/integrar `miniaudio` y decodificadores Fase 1 (`dr_wav`, `dr_flac`, `dr_mp3`, `stb_vorbis`, `libopus`), `koral_linux play` y reproducción JNI.
+- [x] P0.1 (correcciones/fase-6-audio): vendoreados `dr_wav.h`, `dr_flac.h`, `dr_mp3.h`, `stb_vorbis.c` en `third_party/` y creados `core_cpp/include/koral/audio_decoder.hpp`, `core_cpp/src/audio_decoder.cpp` y `core_cpp/src/third_party_impl.c`. Verificado WAV real en Suite 29 y `koral_linux --decode-check`; `M4A/AAC` rechazado explícitamente (§8.1). `libopus` opcional no enlazado.
+- [x] P0.2 (correcciones/fase-6-audio): vendoreado `third_party/miniaudio.h` y creados `core_cpp/include/koral/audio_output.hpp` y `core_cpp/src/audio_output.cpp` (`ma_device`, callback RT sin `malloc`/mutex/I/O). Hardware de audio no verificable en este entorno.
+- [x] P0.3 (correcciones/fase-6-audio): añadidos `--decode-check <file>` y `--play <file>` en `linux/src/main_linux.cpp` y objetivo `koral_third_party` en `CMakeLists.txt` (banderas Penryn intactas; CMake no verificable en este entorno).
+- [ ] P0.4/P0.5 (pendiente): cableado JNI de decodificación/reproducción en Android y pruebas con archivos reales FLAC/MP3/OGG.

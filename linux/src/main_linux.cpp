@@ -1,6 +1,13 @@
 #include "phazor_ng.h"
 #include "koral/art_theme.hpp"
+#include "koral/audio_decoder.hpp"
+#include "koral/audio_output.hpp"
 #include "koral/codec_registry.hpp"
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <thread>
 #include "koral/cue_parser.hpp"
 #include "koral/layout_engine.hpp"
 #include "koral/library_store.hpp"
@@ -153,6 +160,8 @@ int main(int argc, char **argv) {
 #endif
   std::string scan_dir;
   std::string probe_path;
+  std::string decode_check_path;
+  std::string play_path;
   std::string skin_id = "studio_dark";
   float view_w = 1280.0f;
   float view_h = 1024.0f;
@@ -173,6 +182,10 @@ int main(int argc, char **argv) {
       scan_dir = argv[++i];
     } else if (arg == "--probe" && i + 1 < argc) {
       probe_path = argv[++i];
+    } else if (arg == "--decode-check" && i + 1 < argc) {
+      decode_check_path = argv[++i];
+    } else if (arg == "--play" && i + 1 < argc) {
+      play_path = argv[++i];
     } else if (arg == "--skin" && i + 1 < argc) {
       skin_id = argv[++i];
     } else if (arg == "--viewport" && i + 1 < argc) {
@@ -194,6 +207,8 @@ int main(int argc, char **argv) {
                 << "  --viewport <WxH>    Test responsive layout solver (e.g. 640x480, 1280x1024)\n"
                 << "  --scan <dir>        Scan a local music directory offline (including .cue)\n"
                 << "  --probe <file>      Inspect codec, container, and decoder backend\n"
+                << "  --decode-check <f>  Decode audio file through phazor_ng (headless)\n"
+                << "  --play <file>       Play audio file via miniaudio + phazor_ng\n"
                 << "  --mpris2-status     Print MPRIS2 D-Bus & desktop notification capabilities\n"
                 << "  --notify-test       Dispatch safe test desktop notification (if daemon present)\n";
       return 0;
@@ -216,6 +231,115 @@ int main(int argc, char **argv) {
               << "  Lossless: " << (res.lossless ? "Yes" : "No") << "\n"
               << "  Multichannel: " << (res.multichannel_capable ? "Yes (up to 7.1)" : "Stereo") << "\n"
               << "  Backend: " << koral::CodecRegistry::backend_name(res.recommended_backend) << "\n";
+    return 0;
+  }
+
+  if (!decode_check_path.empty()) {
+    auto opened = koral::open_audio_decoder(decode_check_path);
+    if (!opened.decoder) {
+      std::cerr << "Decode failed: " << opened.error << "\n";
+      return 1;
+    }
+    const auto &info = opened.decoder->info();
+    if (info.channels > PHAZOR_MAX_CHANNELS) {
+      std::cerr << "Channel count exceeds PHAZOR_MAX_CHANNELS: " << static_cast<int>(info.channels) << "\n";
+      return 1;
+    }
+    phazor_ctx_t *ctx = phazor_create_with_profile(
+        info.sample_rate, info.channels, PHAZOR_BACKEND_NULL_TEST,
+        low_spec ? PHAZOR_PERF_LOW_SPEC : PHAZOR_PERF_BALANCED);
+    if (!ctx) return 1;
+    phazor_play(ctx);
+    constexpr size_t kChunk = 1024;
+    std::vector<float> in_buf(kChunk * info.channels);
+    std::vector<float> out_buf(kChunk * info.channels);
+    uint64_t total_frames = 0;
+    float peak = 0.0f;
+    double sq_sum = 0.0;
+    uint64_t total_samples = 0;
+    while (true) {
+      const size_t got = opened.decoder->read_frames_f32(in_buf.data(), kChunk);
+      if (got == 0) break;
+      size_t pushed = 0;
+      while (pushed < got) {
+        const size_t n = phazor_push_primary_pcm(
+            ctx, in_buf.data() + pushed * info.channels, got - pushed);
+        pushed += n;
+        if (n > 0) {
+          const size_t ren = phazor_render_frames(ctx, out_buf.data(), n);
+          for (size_t s = 0; s < ren * info.channels; ++s) {
+            const float v = out_buf[s];
+            const float a = std::fabs(v);
+            if (a > peak) peak = a;
+            sq_sum += static_cast<double>(v) * static_cast<double>(v);
+          }
+          total_samples += ren * info.channels;
+          total_frames += ren;
+        }
+      }
+    }
+    phazor_destroy(ctx);
+    const double rms = total_samples > 0 ? std::sqrt(sq_sum / static_cast<double>(total_samples)) : 0.0;
+    std::cout << "Decode check OK: " << decode_check_path << "\n"
+              << "  Codec: " << info.codec_name << "\n"
+              << "  Format: " << info.sample_rate << " Hz, " << static_cast<int>(info.channels) << " ch\n"
+              << "  Frames decoded & rendered: " << total_frames << "\n"
+              << "  Peak: " << peak << ", RMS: " << rms << "\n";
+    return 0;
+  }
+
+  if (!play_path.empty()) {
+    auto opened = koral::open_audio_decoder(play_path);
+    if (!opened.decoder) {
+      std::cerr << "Cannot play file: " << opened.error << "\n";
+      return 1;
+    }
+    const auto &info = opened.decoder->info();
+    if (info.channels > PHAZOR_MAX_CHANNELS) {
+      std::cerr << "Channel count exceeds PHAZOR_MAX_CHANNELS: " << static_cast<int>(info.channels) << "\n";
+      return 1;
+    }
+    static std::atomic<bool> g_stop_requested{false};
+    std::signal(SIGINT, [](int) { g_stop_requested.store(true, std::memory_order_relaxed); });
+    phazor_ctx_t *ctx = phazor_create_with_profile(
+        info.sample_rate, info.channels, PHAZOR_BACKEND_MINIAUDIO,
+        low_spec ? PHAZOR_PERF_LOW_SPEC : PHAZOR_PERF_BALANCED);
+    if (!ctx) return 1;
+    koral::AudioOutputDevice dev;
+    std::string dev_err;
+    phazor_play(ctx);
+    if (!dev.start(ctx, info.sample_rate, info.channels, low_spec ? 1024U : 512U, &dev_err)) {
+      std::cerr << "Audio output error: " << dev_err << "\n";
+      phazor_destroy(ctx);
+      return 1;
+    }
+    std::cout << "Playing " << play_path << " (" << info.codec_name << ", "
+              << info.sample_rate << " Hz, " << static_cast<int>(info.channels) << " ch)\n";
+    constexpr size_t kChunk = 2048;
+    std::vector<float> buf(kChunk * info.channels);
+    uint64_t decoded_total = 0;
+    while (!g_stop_requested.load(std::memory_order_relaxed)) {
+      const size_t got = opened.decoder->read_frames_f32(buf.data(), kChunk);
+      if (got == 0) break;
+      size_t pushed = 0;
+      while (pushed < got && !g_stop_requested.load(std::memory_order_relaxed)) {
+        const size_t n = phazor_push_primary_pcm(
+            ctx, buf.data() + pushed * info.channels, got - pushed);
+        if (n == 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        } else {
+          pushed += n;
+        }
+      }
+      decoded_total += pushed;
+    }
+    phazor_mark_primary_eos(ctx, false);
+    while (!g_stop_requested.load(std::memory_order_relaxed) &&
+           phazor_get_frames_rendered(ctx) < decoded_total) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    dev.stop();
+    phazor_destroy(ctx);
     return 0;
   }
 

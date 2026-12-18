@@ -51,12 +51,33 @@ add_library(koral_core STATIC
   core_cpp/src/offline_analytics.cpp
   core_cpp/src/silence_scanner.cpp
   core_cpp/src/linux_notifications.cpp
+  core_cpp/src/audio_decoder.cpp
+  core_cpp/src/audio_output.cpp
 )
 set_source_files_properties(core_cpp/src/silence_scanner.cpp PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+# 1b. Vendored single-file audio decoders & miniaudio output (isolated from -Werror)
+add_library(koral_third_party STATIC
+  core_cpp/src/third_party_impl.c
+  third_party/stb_vorbis.c
+)
+target_include_directories(koral_third_party PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+if(UNIX AND NOT APPLE)
+  target_link_libraries(koral_third_party PUBLIC ${CMAKE_DL_LIBS} m)
+endif()
+if(NOT MSVC)
+  target_compile_options(koral_third_party PRIVATE -w)
+endif()
+set_target_properties(koral_third_party PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
 target_include_directories(koral_core PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/core_cpp/include
 )
-target_link_libraries(koral_core PUBLIC phazor_ng)
+target_include_directories(koral_core PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_link_libraries(koral_core PUBLIC phazor_ng PRIVATE koral_third_party)
 if(NOT ANDROID)
   find_package(Threads REQUIRED)
   target_link_libraries(koral_core PUBLIC Threads::Threads)

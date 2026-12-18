@@ -13,6 +13,7 @@
 #include "koral/playlist_io.hpp"
 #include "koral/koral_config.hpp"
 #include "koral/tag_editor.hpp"
+#include "koral/audio_decoder.hpp"
 #include "koral/codec_registry.hpp"
 #include "koral/playlist_cue_manager.hpp"
 #include "koral/spectrum_fft.hpp"
@@ -1507,6 +1508,104 @@ static void test_p2_3_cue_playlist_persistence() {
   fs::remove_all(base_dir, ec);
 }
 
+static void test_p0_1_audio_decoder_wav_and_unsupported() {
+  namespace fs = std::filesystem;
+  const fs::path base_dir = fs::temp_directory_path() / "koral_p0_1_test";
+  std::error_code ec;
+  fs::remove_all(base_dir, ec);
+  fs::create_directories(base_dir, ec);
+  const fs::path wav_path = base_dir / "tone.wav";
+
+  /* Synthesize a valid 48 kHz 16-bit PCM stereo WAV (0.5 s = 24,000 frames, 440 Hz @ 0.5 amp) */
+  const uint32_t sr = 48000;
+  const uint16_t ch = 2;
+  const uint16_t bps = 16;
+  const uint32_t frames = 24000;
+  const uint32_t data_bytes = frames * ch * (bps / 8);
+  const uint32_t riff_size = 36 + data_bytes;
+  const uint32_t byte_rate = sr * ch * (bps / 8);
+  const uint16_t block_align = ch * (bps / 8);
+  {
+    std::ofstream ofs(wav_path, std::ios::binary | std::ios::trunc);
+    CHECK(ofs.is_open());
+    auto write_u32 = [&](uint32_t v) {
+      const char b[4] = {
+          static_cast<char>(v & 0xFF), static_cast<char>((v >> 8) & 0xFF),
+          static_cast<char>((v >> 16) & 0xFF), static_cast<char>((v >> 24) & 0xFF)};
+      ofs.write(b, 4);
+    };
+    auto write_u16 = [&](uint16_t v) {
+      const char b[2] = {static_cast<char>(v & 0xFF), static_cast<char>((v >> 8) & 0xFF)};
+      ofs.write(b, 2);
+    };
+    ofs.write("RIFF", 4);
+    write_u32(riff_size);
+    ofs.write("WAVEfmt ", 8);
+    write_u32(16);
+    write_u16(1); /* PCM */
+    write_u16(ch);
+    write_u32(sr);
+    write_u32(byte_rate);
+    write_u16(block_align);
+    write_u16(bps);
+    ofs.write("data", 4);
+    write_u32(data_bytes);
+    const double kPi = 3.14159265358979323846;
+    for (uint32_t i = 0; i < frames; ++i) {
+      const double s = 0.5 * std::sin(2.0 * kPi * 440.0 * static_cast<double>(i) / static_cast<double>(sr));
+      const int16_t pcm = static_cast<int16_t>(s * 32767.0);
+      write_u16(static_cast<uint16_t>(pcm));
+      write_u16(static_cast<uint16_t>(pcm));
+    }
+  }
+
+  CHECK(koral::is_decoder_extension_supported(".wav"));
+  CHECK(koral::is_decoder_extension_supported(".flac"));
+  CHECK(koral::is_decoder_extension_supported(".mp3"));
+  CHECK(koral::is_decoder_extension_supported(".ogg"));
+  CHECK(!koral::is_decoder_extension_supported(".m4a"));
+  CHECK(!koral::is_decoder_extension_supported(".aac"));
+
+  auto opened = koral::open_audio_decoder(wav_path.string());
+  CHECK(opened.decoder != nullptr && opened.decoder->is_open());
+  CHECK(opened.decoder->info().sample_rate == 48000);
+  CHECK(opened.decoder->info().channels == 2);
+  CHECK(opened.decoder->info().total_frames == frames);
+
+  /* Stream decoded PCM through phazor_ng */
+  phazor_ctx_t *ctx = phazor_create(48000, 2, PHAZOR_BACKEND_NULL_TEST);
+  CHECK(ctx != nullptr);
+  phazor_play(ctx);
+  std::vector<float> in_buf(512 * 2), out_buf(512 * 2);
+  uint64_t total_dec = 0;
+  float peak = 0.0f;
+  while (true) {
+    const size_t got = opened.decoder->read_frames_f32(in_buf.data(), 512);
+    if (got == 0) break;
+    CHECK(phazor_push_primary_pcm(ctx, in_buf.data(), got) == got);
+    CHECK(phazor_render_frames(ctx, out_buf.data(), got) == got);
+    for (size_t s = 0; s < got * 2; ++s) {
+      peak = std::max(peak, std::fabs(out_buf[s]));
+    }
+    total_dec += got;
+  }
+  CHECK(total_dec == frames);
+  CHECK(std::abs(peak - 0.5f) < 0.01f);
+  phazor_destroy(ctx);
+
+  /* Verify seek_frame works cleanly */
+  CHECK(opened.decoder->seek_frame(12000));
+  const size_t after_seek = opened.decoder->read_frames_f32(in_buf.data(), 512);
+  CHECK(after_seek == 512);
+
+  /* Decision §8.1: M4A/AAC explicitly rejected with clear message */
+  auto m4a = koral::open_audio_decoder("track.m4a");
+  CHECK(m4a.decoder == nullptr);
+  CHECK(m4a.error.find("AAC/M4A") != std::string::npos);
+
+  fs::remove_all(base_dir, ec);
+}
+
 int main() {
   test_phazor_eq_and_headroom();
   test_bs2b_and_replaygain_and_bitperfect();
@@ -1536,7 +1635,8 @@ int main() {
   test_p3_1_p3_2_true_peak_fir_and_k_weighting();
   test_p3_3_p3_4_curves_and_dsp_response();
   test_p2_3_cue_playlist_persistence();
-  std::cout << "ALL 28 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+  test_p0_1_audio_decoder_wav_and_unsupported();
+  std::cout << "ALL 29 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
   return 0;
 }
 
