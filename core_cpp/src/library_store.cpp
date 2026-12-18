@@ -21,8 +21,22 @@ static std::string norm_key(std::string s) {
   return s;
 }
 
+void LibraryStore::rebuild_indexes() {
+  id_to_index_.clear();
+  id_to_index_.reserve(tracks_.size());
+  identity_to_id_.clear();
+  identity_to_id_.reserve(tracks_.size());
+  for (size_t i = 0; i < tracks_.size(); ++i) {
+    id_to_index_[tracks_[i].id] = i;
+    std::string key = track_identity_key(tracks_[i]);
+    if (!key.empty()) {
+      identity_to_id_.emplace(std::move(key), tracks_[i].id);
+    }
+  }
+}
+
 uint64_t LibraryStore::allocate_track_id() {
-  while (find_track(next_track_id_) != nullptr) {
+  while (id_to_index_.find(next_track_id_) != id_to_index_.end()) {
     ++next_track_id_;
   }
   return next_track_id_++;
@@ -66,12 +80,30 @@ uint64_t LibraryStore::add_track(Track track) {
   if (track.codec == AudioCodecFamily::Unknown && !track.extension.empty()) {
     track.codec = detect_codec_from_extension(track.extension);
   }
+  const size_t new_index = tracks_.size();
   tracks_.push_back(std::move(track));
   const uint64_t assigned_id = tracks_.back().id;
+  id_to_index_[assigned_id] = new_index;
   if (!key.empty()) {
     identity_to_id_.emplace(std::move(key), assigned_id);
   }
   return assigned_id;
+}
+
+bool LibraryStore::remove_track(uint64_t id) {
+  auto it = id_to_index_.find(id);
+  if (it == id_to_index_.end() || it->second >= tracks_.size()) return false;
+  const size_t idx = it->second;
+  const std::string key = track_identity_key(tracks_[idx]);
+  if (!key.empty()) {
+    identity_to_id_.erase(key);
+  }
+  id_to_index_.erase(it);
+  tracks_.erase(tracks_.begin() + static_cast<std::ptrdiff_t>(idx));
+  for (size_t i = idx; i < tracks_.size(); ++i) {
+    id_to_index_[tracks_[i].id] = i;
+  }
+  return true;
 }
 
 size_t LibraryStore::scan_directory(const std::string &dir_path, PlaylistCueManager *pl_mgr) {
@@ -174,17 +206,15 @@ size_t LibraryStore::scan_directory(const std::string &dir_path, PlaylistCueMana
 }
 
 Track *LibraryStore::find_track(uint64_t id) {
-  for (auto &t : tracks_) {
-    if (t.id == id) return &t;
-  }
-  return nullptr;
+  auto it = id_to_index_.find(id);
+  if (it == id_to_index_.end() || it->second >= tracks_.size()) return nullptr;
+  return &tracks_[it->second];
 }
 
 const Track *LibraryStore::find_track(uint64_t id) const {
-  for (const auto &t : tracks_) {
-    if (t.id == id) return &t;
-  }
-  return nullptr;
+  auto it = id_to_index_.find(id);
+  if (it == id_to_index_.end() || it->second >= tracks_.size()) return nullptr;
+  return &tracks_[it->second];
 }
 
 uint64_t LibraryStore::create_playlist(std::string name) {
@@ -430,6 +460,7 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
 
   tracks_.clear();
   playlists_.clear();
+  id_to_index_.clear();
   identity_to_id_.clear();
   std::string line;
   constexpr size_t kMaxStateLines = 500000;
@@ -479,9 +510,12 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
         t.cue_sheet_path = unescape_field(cols[25]);
       }
       if (t.id >= next_track_id_) next_track_id_ = t.id + 1;
+      const size_t new_index = tracks_.size();
+      const uint64_t tid = t.id;
       std::string key = track_identity_key(t);
-      if (!key.empty()) identity_to_id_.emplace(std::move(key), t.id);
       tracks_.push_back(std::move(t));
+      id_to_index_[tid] = new_index;
+      if (!key.empty()) identity_to_id_.emplace(std::move(key), tid);
     } else if (cols[0] == "SIL" && cols.size() >= 9) {
       apply_silence_scan(
           safe_u64(cols[1], 0),
@@ -519,6 +553,7 @@ bool LibraryStore::load_atomic(const std::string &state_file_path) {
       playlists_.push_back(std::move(p));
     }
   }
+  rebuild_indexes();
   return true;
 }
 

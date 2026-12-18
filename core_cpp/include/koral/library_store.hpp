@@ -37,6 +37,7 @@ public:
   bool contains_track_identity(const Track &track) const;
 
   uint64_t add_track(Track track);
+  bool remove_track(uint64_t id);
   size_t scan_directory(const std::string &dir_path, PlaylistCueManager *pl_mgr = nullptr);
   Track *find_track(uint64_t id);
   const Track *find_track(uint64_t id) const;
@@ -72,10 +73,13 @@ public:
   bool load_atomic(const std::string &state_file_path);
 
 private:
+  void rebuild_indexes();
+
   uint64_t next_track_id_ = 1;
   uint64_t next_playlist_id_ = 1;
   std::vector<Track> tracks_;
   std::vector<Playlist> playlists_;
+  std::unordered_map<uint64_t, size_t> id_to_index_;
   std::unordered_map<std::string, uint64_t> identity_to_id_;
 };
 

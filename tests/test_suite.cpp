@@ -33,6 +33,7 @@
       std::abort();                                                            \
     }                                                                          \
   } while (false)
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -1098,6 +1099,66 @@ static void test_p1_3_single_id_generator_and_cue_scan_dedup() {
   fs::remove_all(scan_dir, ec);
 }
 
+static void test_p1_4_50k_tracks_linear_load_and_lookup() {
+  koral::LibraryStore store;
+  constexpr size_t kNumTracks = 50000;
+  for (size_t i = 0; i < kNumTracks; ++i) {
+    koral::Track t;
+    t.path = "/music/bulk/track_" + std::to_string(i) + ".flac";
+    t.filename = "track_" + std::to_string(i) + ".flac";
+    t.extension = ".flac";
+    t.title = "Track " + std::to_string(i);
+    t.duration_ms = 180000;
+    const uint64_t tid = store.add_track(std::move(t));
+    const bool sil_ok = store.apply_silence_scan(tid, 120, 240, 400, false, true, false, -14.0f);
+    CHECK(sil_ok);
+    const bool rg_ok = store.apply_replaygain(tid, -3.5f, 0.92f, -3.2f, 0.95f);
+    CHECK(rg_ok);
+    const bool lyr_ok = store.set_track_lyric_offset(tid, static_cast<int64_t>(i % 500) - 250);
+    CHECK(lyr_ok);
+  }
+  CHECK(store.tracks().size() == kNumTracks);
+
+  koral::LibraryStore mut_store;
+  koral::Track a, b, c;
+  a.path = "/m/a.flac"; b.path = "/m/b.flac"; c.path = "/m/c.flac";
+  const uint64_t ida = mut_store.add_track(a);
+  const uint64_t idb = mut_store.add_track(b);
+  const uint64_t idc = mut_store.add_track(c);
+  const bool removed_b = mut_store.remove_track(idb);
+  CHECK(removed_b);
+  CHECK(mut_store.find_track(idb) == nullptr);
+  CHECK(mut_store.find_track(ida) != nullptr && mut_store.find_track(idc) != nullptr);
+  const bool lyr_idc_ok = mut_store.set_track_lyric_offset(idc, 125);
+  CHECK(lyr_idc_ok);
+  CHECK(mut_store.find_track(idc)->lyric_offset_ms == 125);
+
+  const fs::path state_path = fs::temp_directory_path() / "koral_p1_4_50k.dat";
+  const bool saved = store.save_atomic(state_path.string());
+  CHECK(saved);
+
+  koral::LibraryStore reloaded;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool loaded = reloaded.load_atomic(state_path.string());
+  const auto t1 = std::chrono::steady_clock::now();
+  CHECK(loaded);
+  CHECK(reloaded.tracks().size() == kNumTracks);
+
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
+  std::cout << "[P1.4] Loaded 50,000 tracks (with SIL+RG+LYR) in " << elapsed_ms << " ms\n";
+  CHECK(elapsed_ms < 5000);
+
+  const koral::Track *first = reloaded.find_track(1);
+  const koral::Track *last = reloaded.find_track(kNumTracks);
+  CHECK(first != nullptr && first->silence_scanned && first->rg_analyzed && first->lyric_offset_ms == -250);
+  CHECK(last != nullptr && last->silence_scanned && last->rg_analyzed);
+
+  std::error_code ec;
+  fs::remove(state_path, ec);
+  fs::remove(state_path.string() + ".bak", ec);
+}
+
 int main() {
   test_phazor_eq_and_headroom();
   test_bs2b_and_replaygain_and_bitperfect();
@@ -1120,7 +1181,8 @@ int main() {
   test_runtime_buffer_reconfiguration();
   test_posix_rt_and_android_oboe_calibration();
   test_p1_3_single_id_generator_and_cue_scan_dedup();
-  std::cout << "ALL 21 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
+  test_p1_4_50k_tracks_linear_load_and_lookup();
+  std::cout << "ALL 22 NATIVE C++20/C++17/C17 TEST SUITES PASSED\n";
   return 0;
 }
 
