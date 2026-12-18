@@ -1,5 +1,8 @@
 name: Koral Native CI Tests (C17 / C++17 / C++20)
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [ main, master ]
