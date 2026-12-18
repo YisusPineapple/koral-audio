@@ -8,6 +8,9 @@ android {
     namespace = "com.koral.audioplayer"
     compileSdk = 35
 
+    val enableSplitApks = project.hasProperty("splitApks") &&
+        project.property("splitApks").toString().equals("true", ignoreCase = true)
+
     defaultConfig {
         applicationId = "com.koral.audioplayer"
         minSdk = 24
@@ -21,13 +24,12 @@ android {
                 arguments += listOf("-DKORAL_BUILD_LINUX=OFF", "-DKORAL_BUILD_TESTS=OFF", "-DKORAL_BUILD_BENCH=OFF")
             }
         }
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+        if (!enableSplitApks) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
+            }
         }
     }
-
-    val enableSplitApks = project.hasProperty("splitApks") &&
-        project.property("splitApks").toString().equals("true", ignoreCase = true)
 
     splits {
         abi {
@@ -38,10 +40,25 @@ android {
         }
     }
 
+    val ksPath = System.getenv("KORAL_KEYSTORE_PATH")
+    val hasReleaseKeystore = !ksPath.isNullOrBlank() && file(ksPath).exists()
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("release") {
+                storeFile = file(ksPath!!)
+                storePassword = System.getenv("KORAL_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KORAL_KEY_ALIAS")
+                keyPassword = System.getenv("KORAL_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            if (hasReleaseKeystore) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 

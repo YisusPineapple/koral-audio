@@ -37,14 +37,29 @@ jobs:
 
       - name: Build Universal Release APK (arm64-v8a + armeabi-v7a + x86_64 + x86)
         working-directory: android
+        env:
+          KORAL_KEYSTORE_PATH: ${{ secrets.KORAL_KEYSTORE_PATH }}
+          KORAL_KEYSTORE_PASSWORD: ${{ secrets.KORAL_KEYSTORE_PASSWORD }}
+          KORAL_KEY_ALIAS: ${{ secrets.KORAL_KEY_ALIAS }}
+          KORAL_KEY_PASSWORD: ${{ secrets.KORAL_KEY_PASSWORD }}
         run: gradle assembleRelease --no-daemon
 
       - name: Build Per-ABI Split Release APKs
         working-directory: android
+        env:
+          KORAL_KEYSTORE_PATH: ${{ secrets.KORAL_KEYSTORE_PATH }}
+          KORAL_KEYSTORE_PASSWORD: ${{ secrets.KORAL_KEYSTORE_PASSWORD }}
+          KORAL_KEY_ALIAS: ${{ secrets.KORAL_KEY_ALIAS }}
+          KORAL_KEY_PASSWORD: ${{ secrets.KORAL_KEY_PASSWORD }}
         run: gradle assembleRelease -PsplitApks=true --no-daemon
 
       - name: Build Android App Bundle (.aab)
         working-directory: android
+        env:
+          KORAL_KEYSTORE_PATH: ${{ secrets.KORAL_KEYSTORE_PATH }}
+          KORAL_KEYSTORE_PASSWORD: ${{ secrets.KORAL_KEYSTORE_PASSWORD }}
+          KORAL_KEY_ALIAS: ${{ secrets.KORAL_KEY_ALIAS }}
+          KORAL_KEY_PASSWORD: ${{ secrets.KORAL_KEY_PASSWORD }}
         run: gradle bundleRelease --no-daemon
 
       - name: Collect All Android Packages
